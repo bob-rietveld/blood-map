@@ -9,6 +9,10 @@ namespace diskmap
     Up
     ScanHome
     ScanDisk
+    /// Asks for a folder to scan.
+    Choose
+    /// Opens the privacy policy, which the App Store wants within reach.
+    Privacy
     /// Reads what changed since the last scan.
     Rescan
     /// Reads everything again.
@@ -49,6 +53,10 @@ pub struct State {
     pub ranked_ns: u64 = 0
     /// The app's own bundle, for its icon; empty when it runs outside one.
     pub bundle: str = ""
+    /// Where the App Store version keeps its permissions; empty in the version that needs none.
+    pub keep: str = ""
+    /// Folders the user allowed the App Store version to read.
+    pub allowed: Vec<str> = []
 }
 
 /// The strip where macOS draws the close, minimize and zoom buttons. Nothing to click goes here.
@@ -56,6 +64,9 @@ const STRIP: f32 = 28.0
 const TOP: f32 = 106.0
 /// Width of the controls right of the path.
 const CONTROLS: f32 = 456.0
+/// Width of the button that asks for a folder, with its gap.
+const CHOOSER: f32 = 38.0
+const PRIVACY: str = "https://github.com/bob-rietveld/blood-map/blob/main/docs/privacy.md"
 const FOOT: f32 = 46.0
 const EDGE: f32 = 12.0
 const HEAD: f32 = 20.0
@@ -272,6 +283,24 @@ pub fn bundle_of(program: str) -> str {
     program[0..end + 4].clone()
 }
 
+/// What the App Store version shows until the user has chosen a folder.
+priv fn welcome(s: State, mut v: ui.View<Msg>, page: ui.StyleId, muted: ui.StyleId) {
+    let big = v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD) })
+    v.col("welcome", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 14.0, style: page }) { mut v =>
+        if !s.bundle.is_empty() {
+            v.icon("logo", s.bundle, ui.Size { w: 96.0, h: 96.0 }, ui.IconSpec { kind: .File, tint: .Native {} })
+        }
+        v.text("ask", "What would you like to map?", big)
+        v.text("why", "Blood Map can only look inside folders you choose. It never changes your files.", muted)
+        v.row("pick", ui.Box { w: .Hug, gap: 10.0 }) { mut v =>
+            ui.kit.button(mut v, "home", "Home folder", ui.kit.ButtonStyle { kind: .Primary }, .Dark, .ScanHome)
+            ui.kit.button(mut v, "disk", "Whole disk", ui.kit.ButtonStyle {}, .Dark, .ScanDisk)
+            ui.kit.button(mut v, "other", "Another folder…", ui.kit.ButtonStyle {}, .Dark, .Choose)
+        }
+        ui.kit.button(mut v, "privacy", "Privacy", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .Privacy)
+    }
+}
+
 priv fn draw(s: State, mut v: ui.View<Msg>) {
     let t = ui.Theme.dark()
     let w = std.num.max(v.width() - EDGE * 2.0, 80.0)
@@ -279,6 +308,7 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
     let muted = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
     let strong = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
     let page = v.style(ui.Style { bg: .Some(t.bg) })
+    if s.root.is_empty() { welcome(s, mut v, page, muted); return }
     v.col("root", ui.Box { h: .Fill, style: page, pad: ui.Insets.xy(EDGE, 0.0) }) { mut v =>
         v.key(ui.KeyIn.Escape, ui.Mods {}, .Up)
         v.key(ui.KeyIn.Backspace, ui.Mods {}, .Up)
@@ -306,7 +336,7 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
                         widths.push(v.measure_text(label, font) + 32.0)
                         names.push(move label)
                     }
-                    let from = first_step(widths, w - CONTROLS)
+                    let from = first_step(widths, w - CONTROLS - if s.keep.is_empty() { 0.0 } else { CHOOSER })
                     for i in 0..trail.len() {
                         if i > 0 && i < from {
                             if i == 1 { v.text("gap", "› …", muted) }
@@ -319,6 +349,7 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
                 let place = if s.root == s.home { 0 } else if s.root == "/" { 1 } else { 2 }
                 ui.kit.segments(mut v, "place", ["Home", "Whole disk"], place, 184.0, .Dark) { i => if i == 0 { .ScanHome } else { .ScanDisk } }
                 ui.kit.segments(mut v, "show", ["Map", "Largest files"], if s.list { 1 } else { 0 }, 208.0, .Dark) { i => if i == 0 { .ShowMap } else { .ShowList } }
+                if !s.keep.is_empty() { ui.kit.icon_button(mut v, "choose", "Choose a folder", "folder", .Sm, .Ghost, .Dark, .Choose) }
                 ui.kit.icon_button(mut v, "again", "Rescan", "arrow.clockwise", .Sm, .Ghost, .Dark, .Rescan)
             }
             v.row("sum", ui.Box { align: .Center, gap: 10.0, h: .Fixed(28.0) }) { mut v =>
@@ -355,13 +386,14 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
                 v.text("size", "${bytes_text(n.size)}  (${share / 10}.${share % 10}%)", strong)
                 let path = if n.kind is .Rest { "${s.tree.path(n.parent)}: ${tile_name(s.tree, id)}" } else { s.tree.path(id) }
                 let font = ui.Font.sized(12.0, ui.FACE_REGULAR)
-                let label = clip(mut v, path, font, w - 390.0)
+                let label = clip(mut v, path, font, w - if s.keep.is_empty() { 390.0 } else { 470.0 })
                 v.text("path", label, muted)
             } else {
                 v.text("tip", if s.list { "Click a file to find it on the map. Esc goes back to the map." }
                     else { "Click a folder to open it. Click a file to select it. Esc goes back up." }, muted)
             }
             v.space()
+            if !s.keep.is_empty() { ui.kit.button(mut v, "privacy", "Privacy", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .Privacy) }
             ui.kit.button(mut v, "copy", if s.note.is_empty() { "Copy path" } else { s.note.clone() }, ui.kit.ButtonStyle { size: .Sm }, .Dark, .CopyPath { node: s.picked ?? s.at })
             let what = if s.picked is .Some(_) { "Show file in Finder" } else { "Show folder in Finder" }
             ui.kit.button(mut v, "reveal", what, ui.kit.ButtonStyle { size: .Sm }, .Dark, .Reveal)
@@ -463,11 +495,28 @@ priv fn State.restart(mut s: State, root: str, full: bool, jobs: std.sync.Channe
     let saving = s.scan.saving
     let list = s.list
     let bundle = s.bundle.clone()
+    let keep = s.keep.clone()
+    let allowed = s.allowed.clone()
     s = State.start(root, s.home, s.cache, s.run + 1, full)
     s.bundle = move bundle
+    s.keep = move keep
+    s.allowed = move allowed
     s.scan.saving = saving
     s.list = list
     cmds.send(.Tick { run: s.run })
+}
+
+/// Scans `want`, asking for it first when the sandbox keeps it closed.
+priv fn State.visit(mut s: State, want: str, jobs: std.sync.Channel<Job>, mut cmds: ui.Cmds<Msg>) needs { std.os.Libc, std.sys.Process, std.sys.Fs, Events, Bookmarks, ui.desktop.Host, std.sys.Clock } {
+    let root = want.clone()
+    if !s.keep.is_empty() && !covered(s.allowed, want) {
+        let .Some(chosen) = ask(want) else { return }
+        root = std.sys.Fs.resolve(chosen) catch { _ => chosen.clone() }
+        remember(s.keep, root)
+        s.allowed.push(root.clone())
+    }
+    if !s.keep.is_empty() { std.sys.write_text(join(s.keep, "last"), root) catch { _ => {} } }
+    s.restart(root, false, jobs, mut cmds)
 }
 
 /// Reads only what changed and stays in the open folder.
@@ -482,10 +531,10 @@ priv fn State.update(mut s: State, jobs: std.sync.Channel<Job>, mut cmds: ui.Cmd
     cmds.send(.Tick { run: s.run })
 }
 
-pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, window: u64, jobs: std.sync.Channel<Job>, found: std.sync.Channel<Found>) needs { std.os.Libc, std.sys.Process, ui.WindowHost, Events, std.sys.Clock } {
+pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, window: u64, jobs: std.sync.Channel<Job>, found: std.sync.Channel<Found>) needs { std.os.Libc, std.sys.Process, std.sys.Fs, ui.WindowHost, ui.desktop.Host, Events, Bookmarks, std.sys.Clock } {
     match move msg {
         .Tick(run) => {
-            if run != s.run { return }
+            if run != s.run || s.root.is_empty() { return }
             let had = s.tree.nodes.len()
             let any = s.scan.pump(mut s.tree, jobs, found, 1_000_000, 30_000_000)
             s.took_ns = std.perf.now_ns() - s.began_ns
@@ -496,10 +545,18 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, window: u64, 
         .Open(node) => s.open(node)
         .Pick(node) => s.pick(node)
         .Up => s.up()
-        .ScanHome => s.restart(s.home.clone(), false, jobs, mut cmds)
-        .ScanDisk => s.restart("/", false, jobs, mut cmds)
-        .Rescan => s.update(jobs, mut cmds)
-        .FullScan => s.restart(s.root.clone(), true, jobs, mut cmds)
+        .ScanHome => s.visit(s.home.clone(), jobs, mut cmds)
+        .ScanDisk => s.visit("/", jobs, mut cmds)
+        .Choose => {
+            let .Some(chosen) = ask(if s.root.is_empty() { s.home.clone() } else { s.root.clone() }) else { return }
+            let root = std.sys.Fs.resolve(chosen) catch { _ => chosen.clone() }
+            if !s.keep.is_empty() { remember(s.keep, root) }
+            s.allowed.push(root.clone())
+            s.visit(root, jobs, mut cmds)
+        }
+        .Privacy => { ui.desktop.open_url(PRIVACY) catch { _ => {} } }
+        .Rescan => if !s.root.is_empty() { s.update(jobs, mut cmds) }
+        .FullScan => if !s.root.is_empty() { s.restart(s.root.clone(), true, jobs, mut cmds) }
         .List => { s.list = !s.list; s.rank() }
         .ShowMap => s.list = false
         .ShowList => { s.list = true; s.rank() }
@@ -511,21 +568,25 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, window: u64, 
         }
         .ClearNote(copies) => { if copies == s.copies { s.note = "" } }
         .Reveal => {
-            let cmd = std.sys.command("/usr/bin/open")
-            cmd.args = ["-R", s.tree.path(s.picked ?? s.at)]
-            let _done: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+            ui.desktop.reveal_file(s.tree.path(s.picked ?? s.at)) catch { _ => {} }
         }
     }
 }
 
 pub fn main() -> u8 needs { std.sys.Env } {
-    let home = std.os.env("HOME") catch { _ => "/" }
+    let own = std.os.env("HOME") catch { _ => "/" }
+    let home = real_home(own)
+    // Only the sandbox of the App Store version gives the app a home of its own.
+    let keep = if own == home { "" } else { join(own, "Library/Application Support/folders") }
     let args = std.os.args()
     let program = if std.os.argv0_bytes() is .Some(b) { b.to_str() catch { _ => "" } } else { "" }
-    let cache = join(home, "Library/Caches/local.blood.diskmap")
-    provide { ui.WindowHost, std.os.Libc, DirAttrs, Events, std.sys.Host, std.tasks.PoolTasks } {
+    let cache = join(own, "Library/Caches/local.blood.diskmap")
+    provide { ui.WindowHost, ui.desktop.Host.Live, std.os.Libc, DirAttrs, Events, Bookmarks, std.sys.Host, std.tasks.PoolTasks } {
         // macOS names changed folders by their real path, so the map uses that too.
-        let root = if args.len() > 0 { std.sys.Fs.resolve(args[0]) catch { _ => args[0].clone() } } else { home.clone() }
+        let allowed = if keep.is_empty() { [] } else { recall(keep) }
+        let start = if args.len() > 0 { args[0].clone() } else if keep.is_empty() { home.clone() }
+            else { std.sys.Fs.read_text(join(keep, "last")) catch { _ => "" } }
+        let root = if !keep.is_empty() && !covered(allowed, start) { "" } else { std.sys.Fs.resolve(start) catch { _ => start.clone() } }
         let sh = ui.Window.open(1100.0, 740.0, "Blood Map", .Dark, .Standard { min_w_pt: 760.0, min_h_pt: 480.0 })
         if !sh.is_open() { return 2 }
         let window = sh.host_handle()
@@ -533,6 +594,8 @@ pub fn main() -> u8 needs { std.sys.Env } {
             let w = ui.Scene.open<Msg>(1024, 1100.0, 740.0)
             let s = State.start(root, home, cache, 1, false)
             s.bundle = bundle_of(program)
+            s.keep = keep.clone()
+            s.allowed = allowed.clone()
             ui.dispatch_with(mut w, mut s, .Tick { run: 1 }, draw) { mut s, move m, move c =>
                 update(mut s, move m, mut c, window, jobs, found)
                 move c

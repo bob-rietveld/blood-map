@@ -370,3 +370,17 @@ test "the app finds its own bundle" {
     assert bundle_of("/Applications/Blood Map.app/Contents/MacOS/diskmap") == "/Applications/Blood Map.app"
     assert bundle_of("/tmp/diskmap") == ""
 }
+
+test "the sandbox still knows the real home folder" {
+    assert real_home("/Users/ann/Library/Containers/some.app/Data") == "/Users/ann"
+    assert real_home("/Users/ann") == "/Users/ann"
+}
+
+test "an allowed folder covers what is inside it and nothing beside it" {
+    assert covered(["/Users/ann"], "/Users/ann")
+    assert covered(["/Users/ann"], "/Users/ann/Movies")
+    assert !covered(["/Users/ann"], "/Users/anna")
+    assert !covered(["/Users/ann"], "/")
+    assert covered(["/"], "/Users/ann")
+    assert !covered([], "/Users/ann")
+}
