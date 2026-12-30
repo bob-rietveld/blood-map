@@ -462,7 +462,9 @@ priv fn State.restart(mut s: State, root: str, full: bool, jobs: std.sync.Channe
     forget(jobs)
     let saving = s.scan.saving
     let list = s.list
+    let bundle = s.bundle.clone()
     s = State.start(root, s.home, s.cache, s.run + 1, full)
+    s.bundle = move bundle
     s.scan.saving = saving
     s.list = list
     cmds.send(.Tick { run: s.run })
