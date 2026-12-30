@@ -10,3 +10,4 @@
 *.app/
 .DS_Store
 .build.*
+store/

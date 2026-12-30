@@ -1,0 +1,99 @@
+/// Folders the user allowed the App Store version to read. Its sandbox can read nothing else, so it
+/// asks with macOS's own picker and keeps the permission for the next time it opens.
+namespace diskmap
+
+/// Bookmark calls of CoreFoundation. Pointers to its objects are plain numbers here.
+pub shareable extern service Bookmarks {
+    fn url(alloc: u64, path: [u8], len: i64, folder: u8) -> u64 = "CFURLCreateFromFileSystemRepresentation"
+    fn create(alloc: u64, url: u64, options: u64, props: u64, relative: u64, error: u64) -> u64 = "CFURLCreateBookmarkData"
+    fn resolve(alloc: u64, data: u64, options: u64, relative: u64, props: u64, stale: u64, error: u64) -> u64 = "CFURLCreateByResolvingBookmarkData"
+    fn start(url: u64) -> u8 = "CFURLStartAccessingSecurityScopedResource"
+    fn path(url: u64, resolve: u8, mut out: [u8], len: i64) -> u8 = "CFURLGetFileSystemRepresentation"
+    fn data(alloc: u64, bytes: [u8], len: i64) -> u64 = "CFDataCreate"
+    fn len(data: u64) -> i64 = "CFDataGetLength"
+    /// The C call takes `from` and `count` as one CFRange, which arm64 passes just like two numbers.
+    fn copy(data: u64, from: i64, count: i64, mut out: [u8]) = "CFDataGetBytes"
+    fn drop(object: u64) = "CFRelease"
+}
+
+// kCFURLBookmarkCreationWithSecurityScope and ...SecurityScopeAllowOnlyReadAccess
+const KEEP_READ: u64 = 0x1800
+// kCFURLBookmarkResolutionWithSecurityScope and ...WithoutUIMask
+const WITH_SCOPE: u64 = 0x500
+
+/// The user's real home folder; inside the sandbox `HOME` names the app's own container.
+pub fn real_home(home: str) -> str {
+    let end = home.find("/Library/Containers/") catch { _ => return home.clone() }
+    home[0..end].clone()
+}
+
+/// Whether one of the `allowed` folders is `path` or holds it.
+pub fn covered(allowed: [str], path: str) -> bool {
+    for a in allowed {
+        if a == "/" || a == path || path.starts_with("$a/") { return true }
+    }
+    false
+}
+
+/// A bookmark that opens `path` again after a restart, or nothing when macOS refuses one.
+priv fn bookmark(path: str) -> Vec<u8> needs { Bookmarks } {
+    let raw = std.bytes.of_str(path)
+    let url = Bookmarks.url(0, raw, raw.len().to_i64(), 1)
+    if url == 0 { return [] }
+    let data = Bookmarks.create(0, url, KEEP_READ, 0, 0, 0)
+    Bookmarks.drop(url)
+    if data == 0 { return [] }
+    let count = Bookmarks.len(data)
+    let out = Vec.filled<u8>(count.to_u64(), 0)
+    Bookmarks.copy(data, 0, count, mut out)
+    Bookmarks.drop(data)
+    out
+}
+
+/// Opens access to the folder a bookmark names, for as long as the app runs. Answers its path.
+priv fn unlock(raw: [u8]) -> Option<str> needs { Bookmarks } {
+    let data = Bookmarks.data(0, raw, raw.len().to_i64())
+    if data == 0 { return .None }
+    let url = Bookmarks.resolve(0, data, WITH_SCOPE, 0, 0, 0, 0)
+    Bookmarks.drop(data)
+    if url == 0 { return .None }
+    // Access lasts until the app ends, so `url` is kept.
+    if Bookmarks.start(url) == 0 { Bookmarks.drop(url); return .None }
+    let buf = Vec.filled<u8>(1024, 0)
+    if Bookmarks.path(url, 1, mut buf, 1024) == 0 { return .None }
+    let n: u64 = 0
+    while n < buf.len() && buf[n] != 0 { n += 1 }
+    let path = std.text.from_utf8_slice(buf[0..n]) catch { _ => return .None }
+    .Some(path)
+}
+
+/// Keeps permission for `path` in `dir`.
+pub fn remember(dir: str, path: str) needs { Bookmarks, std.sys.Fs } {
+    let raw = bookmark(path)
+    if raw.is_empty() { return }
+    std.sys.Fs.make_dir_all(dir) catch { _ => return }
+    std.sys.Fs.write(join(dir, "folder${path.replace("/", "_")}.bookmark"), raw) catch { _ => {} }
+}
+
+/// Opens every folder kept in `dir` and answers their paths.
+pub fn recall(dir: str) -> Vec<str> needs { Bookmarks, std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = std.sys.Fs.list(dir) catch { _ => return out }
+    for e in entries {
+        if !e.name.ends_with(".bookmark") { continue }
+        let raw = std.sys.Fs.read(join(dir, e.name)) catch { _ => continue }
+        if unlock(raw) is .Some(path) { out.push(path.clone()) }
+    }
+    out
+}
+
+/// Asks for a folder, starting at `from`. Answers nothing when the user cancels.
+pub fn ask(from: str) -> Option<str> needs { ui.desktop.Host } {
+    let got = ui.desktop.open_files(ui.desktop.OpenFileOptions {
+        title: .Some("Choose a folder to map"), prompt: .Some("Map This Folder"), directory: .Some(from.clone())
+        can_choose_files: false, can_choose_directories: true
+    }) catch { _ => return .None }
+    let .Some(paths) = got else { return .None }
+    if paths.is_empty() { return .None }
+    .Some(paths[0].clone())
+}

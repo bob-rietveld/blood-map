@@ -13,7 +13,7 @@ A small Mac app that shows what is using space on your disk as a clickable map. 
 - **Saved scans:** the map opens with your last scan and reads only the folders that changed since.
 - **Copy path** and **Show in Finder** for the selected file or the open folder.
 
-Blood Map only looks. It has no way to delete or change your files.
+Blood Map only looks. It has no way to delete or change your files, and it sends nothing anywhere ([privacy policy](docs/privacy.md)).
 
 ![The largest files in /System/Library](docs/largest-files.png)
 
@@ -35,6 +35,8 @@ open "Blood Map.app"
 ```
 
 The first build downloads Blood's `ui` package. The app opens on your home folder, and macOS may ask for permission to read folders such as Documents and Downloads. Folders you don't allow are counted as "couldn't be read".
+
+`./build.sh store` builds a version for the Mac App Store in `store/`. It runs in Apple's sandbox, so it asks which folder to map and can read nothing else.
 
 ## Keyboard
 
@@ -80,6 +82,7 @@ blood run diskmap.list.main -- ~/Downloads   # prints the largest folders
 | `bulk.blood` | Reading a folder with `getattrlistbulk` |
 | `events.blood` | Finding changed folders with FSEvents |
 | `save.blood` | The saved scan file |
+| `access.blood` | Asking for folders and remembering them, for the App Store version |
 | `tree.blood`, `layout.blood` | The folder tree and the tile layout |
 | `list.blood` | The command-line version |
 | `icon.icns`, `docs/logo.svg` | The app icon and the drawing it is made from |
