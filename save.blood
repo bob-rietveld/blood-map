@@ -1,0 +1,173 @@
+/// Keeps the last scan in a file, so the map can open with it and only read what changed since.
+namespace diskmap
+
+/// Everything a later scan needs to carry on from this one.
+pub struct Saved {
+    pub tree: Tree
+    pub links: Map<LinkId, Holder>
+    pub extras: Vec<Extra>
+    pub mark: Mark
+}
+
+/// Where in macOS's log of changes a scan started.
+pub struct Mark {
+    /// The disk's log; event numbers from another log mean nothing.
+    pub log: str = ""
+    pub event: u64 = 0
+    /// When everything was last read from the disk, in seconds since 1970.
+    pub full_at: u64 = 0
+}
+
+const MAGIC: str = "DISKMAP1"
+const HAS_INO: u8 = 4
+const UNREAD: u8 = 8
+
+/// The file for a scan of `root` in the folder `dir`.
+pub fn save_path(dir: str, root: str) -> str { join(dir, "scan${root.replace("/", "_")}.map") }
+
+/// Small numbers take one byte, bigger ones up to ten.
+priv fn put(mut b: std.bytes.Bytes, n: u64) {
+    let left = n
+    while left >= 128 {
+        b.push_byte((left & 127).to_u8() | 128)
+        left = left >> 7
+    }
+    b.push_byte(left.to_u8())
+}
+
+priv fn put_text(mut b: std.bytes.Bytes, s: str) {
+    put(mut b, s.len())
+    b.push_str(s)
+}
+
+priv fn take(mut r: std.bytes.Reader) -> u64 fails { std.Malformed } {
+    let n: u64 = 0
+    let shift: u64 = 0
+    while shift < 64 {
+        let .Some(byte) = r.u8() else { fail std.Malformed { at: r.pos() } }
+        n = n | ((byte & 127).to_u64() << shift)
+        if byte < 128 { return n }
+        shift += 7
+    }
+    fail std.Malformed { at: r.pos() }
+}
+
+priv fn take_text(mut r: std.bytes.Reader) -> str fails { std.Malformed } {
+    let len = take(mut r)?
+    let .Some(raw) = r.take(len) else { fail std.Malformed { at: r.pos() } }
+    std.text.from_utf8_slice(raw)?
+}
+
+/// Writes the scan as bytes. Folders come before what is inside them, and their sizes are left out
+/// because they can be added up again.
+pub fn encode(t: Tree, links: Map<LinkId, Holder>, extras: Vec<Extra>, mark: Mark) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(t.nodes.len() * 24 + 64)
+    b.push_str(MAGIC)
+    put_text(mut b, t.nodes[0].name)
+    put_text(mut b, mark.log)
+    put(mut b, mark.event)
+    put(mut b, mark.full_at)
+    // Where each node ends up in the file.
+    let spot = Vec.filled<u64>(t.nodes.len(), 0)
+    let next: u64 = 0
+    let left: Vec<u64> = [0]
+    while true {
+        let id = left.pop() catch { _ => break }
+        let n = t.nodes[id]
+        spot[id] = next
+        next += 1
+        let kind: u8 = match n.kind { .Dir => 0, .File => 1, .Rest => 2 }
+        b.push_byte(kind | (if n.ino != 0 { HAS_INO } else { 0 }) | (if n.unread { UNREAD } else { 0 }))
+        if id != 0 { put_text(mut b, n.name) }
+        if n.ino != 0 { put(mut b, n.ino) }
+        match n.kind {
+            .Dir => put(mut b, n.kids.len())
+            .File => put(mut b, n.size)
+            .Rest => { put(mut b, n.size); put(mut b, n.files) }
+        }
+        for k in n.kids { left.push(k) }
+    }
+    put(mut b, links.len())
+    links.for_each { id, h =>
+        put(mut b, id.disk)
+        put(mut b, id.ino)
+        put(mut b, spot[h.folder])
+    }
+    put(mut b, extras.len())
+    for e in extras {
+        put(mut b, e.id.disk)
+        put(mut b, e.id.ino)
+        put(mut b, spot[e.folder])
+    }
+    b.push_str(MAGIC)
+    b
+}
+
+/// Reads back what `encode` wrote. Fails on a damaged file or one for another folder.
+pub fn decode(raw: [u8], root: str) -> Saved fails { std.Malformed } {
+    let r = std.bytes.Reader.new(raw)
+    check_magic(mut r)?
+    if take_text(mut r)? != root { fail std.Malformed { at: r.pos() } }
+    let mark = Mark { log: take_text(mut r)?, event: take(mut r)?, full_at: take(mut r)? }
+    let t = Tree { nodes: [] }
+    // Folders still being filled, with how many entries each has to come.
+    let open: Vec<(u64, u64)> = []
+    while true {
+        let id = t.nodes.len()
+        let .Some(tag) = r.u8() else { fail std.Malformed { at: r.pos() } }
+        let name = if id == 0 { root.clone() } else { take_text(mut r)? }
+        let ino = if tag & HAS_INO != 0 { take(mut r)? } else { 0 }
+        let parent: u64 = 0
+        if id != 0 {
+            let top = open.len() - 1
+            parent = open[top].0
+            open[top].1 -= 1
+        }
+        let n = Node { name: move name, kind: .Dir, parent, ino, unread: tag & UNREAD != 0 }
+        let more: u64 = 0
+        match tag & 3 {
+            0 => more = take(mut r)?
+            1 => { n.kind = .File; n.size = take(mut r)?; n.files = 1 }
+            2 => { n.kind = .Rest; n.size = take(mut r)?; n.files = take(mut r)? }
+            _ => fail std.Malformed { at: r.pos() }
+        }
+        if id == 0 && !(n.kind is .Dir) { fail std.Malformed { at: r.pos() } }
+        if n.unread { t.unread += 1 }
+        t.nodes.push(move n)
+        if id != 0 { t.nodes[parent].kids.push(id) }
+        if more > 0 { open.push((id, more)) }
+        while open.len() > 0 && open[open.len() - 1].1 == 0 { let _ = open.pop()  catch { _ => break } }
+        if open.is_empty() { break }
+    }
+    // Every node comes after its folder, so going backwards adds up whole folders.
+    for back in 1..t.nodes.len() {
+        let id = t.nodes.len() - back
+        let up = t.nodes[id].parent
+        t.nodes[up].size = t.nodes[up].size.saturating_add(t.nodes[id].size)
+        t.nodes[up].files = t.nodes[up].files.saturating_add(t.nodes[id].files)
+    }
+    let links: Map<LinkId, Holder> = Map.new()
+    for _ in 0..take(mut r)? {
+        let id = LinkId { disk: take(mut r)?, ino: take(mut r)? }
+        links.insert(id, Holder { folder: take_node(mut r, t)?, round: 0 })
+    }
+    let extras: Vec<Extra> = []
+    for _ in 0..take(mut r)? {
+        let id = LinkId { disk: take(mut r)?, ino: take(mut r)? }
+        extras.push(Extra { id, folder: take_node(mut r, t)?, round: 0 })
+    }
+    check_magic(mut r)?
+    Saved { tree: move t, links: move links, extras: move extras, mark: move mark }
+}
+
+priv fn take_node(mut r: std.bytes.Reader, t: Tree) -> u64 fails { std.Malformed } {
+    let id = take(mut r)?
+    if id >= t.nodes.len() { fail std.Malformed { at: r.pos() } }
+    id
+}
+
+/// Stands at both ends, so a file that was cut short is noticed.
+priv fn check_magic(mut r: std.bytes.Reader) fails { std.Malformed } {
+    let .Some(raw) = r.take(MAGIC.len()) else { fail std.Malformed { at: r.pos() } }
+    if !std.bytes.eq(raw, MAGIC) { fail std.Malformed { at: r.pos() } }
+}

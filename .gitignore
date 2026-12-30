@@ -1,0 +1,12 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/diskmap
+Disk Map.app/
+.DS_Store
+.build.*

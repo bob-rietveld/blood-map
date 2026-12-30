@@ -1,0 +1,409 @@
+/// Reads folders on background readers while the window keeps running.
+namespace diskmap
+
+/// Files listed one by one per folder; the rest are counted together.
+pub const KEEP_FILES: u64 = 200
+/// Files this big keep their file number, so a new hard link to one is recognised.
+const BIG: u64 = 1_000_000
+/// Readers mostly wait for the disk, so there are more of them than processor cores.
+const READERS: u64 = 16
+/// macOS advises reading everything now and then, in case its log of changes missed something.
+const FULL_EVERY_S: u64 = 30 * 24 * 3600
+const REPLAY_LIMIT_NS: u64 = 60_000_000_000
+
+/// A file with more than one name on disk. Its space is counted once.
+pub struct Linked { pub name: str, pub size: u64, pub ino: u64 }
+pub struct Entry { pub name: str, pub size: u64, pub ino: u64 = 0 }
+pub struct Dir { pub name: str, pub ino: u64 }
+
+/// What one folder holds, before it is added to the tree.
+pub struct Listing {
+    pub ok: bool = false
+    pub dev: u64 = 0
+    pub dirs: Vec<Dir> = []
+    pub files: Vec<Entry> = []
+    pub linked: Vec<Linked> = []
+    pub rest_size: u64 = 0
+    pub rest_files: u64 = 0
+}
+
+@derive(Copy, Eq, Hash) pub struct LinkId { pub disk: u64, pub ino: u64 }
+/// The folder a hard-linked file is counted in, and the round that last saw it there.
+@derive(Copy) pub struct Holder { pub folder: u64, pub round: u64 }
+/// Another folder with a name for a file that is counted elsewhere.
+@derive(Copy) pub struct Extra { pub id: LinkId, pub folder: u64, pub round: u64 }
+
+/// What a background reader is asked to do.
+pub enum Ask {
+    /// List a folder. `again` when the tree already has it from an earlier scan.
+    Folder { again: bool }
+    /// Read the saved scan in `file`.
+    Open { file: str, disk: u64 }
+    /// Find the folders that changed after an event.
+    Changes { since: u64 }
+    Save { file: str, bytes: std.bytes.Bytes }
+}
+
+pub enum News {
+    Folder { listing: Listing }
+    Opened { saved: Option<Saved> }
+    Changed { changes: Option<Changes> }
+    Wrote
+}
+
+/// Work for a reader. `run` tells scans apart, so answers to an old one can be dropped.
+pub struct Job { pub run: u64, pub node: u64, pub path: str, pub ask: Ask = .Folder { again: false } }
+pub struct Found { pub job: Job, pub news: News }
+
+pub struct Scan {
+    pub run: u64
+    /// Work not yet handed to a reader.
+    pub queue: Vec<Job>
+    /// Work the readers still have.
+    pub waiting: u64 = 0
+    pub devs: Vec<u64>
+    pub links: Map<LinkId, Holder>
+    pub extras: Vec<Extra> = []
+    /// Where this scan started in macOS's log of changes.
+    pub mark: Mark = Mark {}
+    /// Only folders that changed are read.
+    pub again: bool = false
+    pub round: u64 = 1
+    /// Folders read again, with the round that did it.
+    pub fresh: Map<u64, u64>
+    /// Big files by number, filled in when a new hard link turns up.
+    pub big: Map<u64, u64>
+    /// Saves still being written.
+    pub saving: u64 = 0
+}
+
+/// Places that would count the same data twice, or are not on this disk.
+priv fn skipped(path: str) -> bool {
+    path == "/System/Volumes" || path == "/Volumes" || path == "/dev"
+}
+
+priv fn dev_of(path: str) -> u64 needs { std.os.Libc } {
+    let st = std.os.lstat(path) catch { _ => return 0 }
+    std.sys.stat_dev(st)
+}
+
+/// The disks a scan of `root` covers.
+pub fn disks(root: str) -> Vec<u64> needs { std.os.Libc } {
+    let devs: Vec<u64> = [dev_of(root)]
+    // macOS joins these two volumes into one tree at "/".
+    if root == "/" { devs.push(dev_of("/System/Volumes/Data")) }
+    devs
+}
+
+/// The disk whose log of changes covers a scan: the one that isn't sealed by macOS.
+priv fn Scan.disk(s: Scan) -> u64 { s.devs[s.devs.len() - 1] }
+
+priv fn now_s() -> u64 needs { std.sys.Clock } { std.time.wall_ns().to_u64() / 1_000_000_000 }
+
+/// Starts reading everything under `root`.
+pub fn Scan.start(root: str, run: u64) -> Scan needs { std.os.Libc, Events, std.sys.Clock } {
+    let s = Scan { run, queue: [], devs: disks(root), links: Map.new(), fresh: Map.new(), big: Map.new() }
+    s.mark = Mark { log: log_name(s.disk()), event: log_position(s.disk(), now_s()), full_at: now_s() }
+    s.queue.push(Job { run, node: 0, path: root.clone() })
+    s
+}
+
+/// Starts with the scan saved in `file`, or reads everything when there is none to use.
+pub fn Scan.resume(root: str, run: u64, file: str) -> Scan needs { std.os.Libc, Events, std.sys.Clock } {
+    let s = Scan.start(root, run)
+    s.queue = []
+    s.queue.push(Job { run, node: 0, path: root.clone(), ask: .Open { file: file.clone(), disk: s.disk() } })
+    s
+}
+
+/// Looks for changes since this scan, which must be done.
+pub fn Scan.update(mut s: Scan, t: Tree, run: u64) needs { Events, std.sys.Clock } {
+    s.run = run
+    s.look(t)
+}
+
+priv fn Scan.look(mut s: Scan, t: Tree) needs { Events, std.sys.Clock } {
+    let since = s.mark.event
+    s.mark.event = log_position(s.disk(), now_s())
+    s.again = true
+    s.round += 1
+    s.queue.push(Job { run: s.run, node: 0, path: t.nodes[0].name.clone(), ask: .Changes { since } })
+}
+
+pub fn Scan.done(s: Scan) -> bool { s.queue.is_empty() && s.waiting == 0 }
+
+/// Hands the finished scan to a reader to write to `file`.
+pub fn Scan.save(mut s: Scan, t: Tree, file: str, jobs: std.sync.Channel<Job>) {
+    if s.mark.log.is_empty() { return }
+    let bytes = encode(t, s.links, s.extras, s.mark)
+    let job = Job { run: s.run, node: 0, path: "", ask: .Save { file: file.clone(), bytes: move bytes } }
+    if jobs.try_send(move job).is_ok() { s.saving += 1 }
+}
+
+pub fn read_folder(path: str) -> Listing needs { std.os.Libc, DirAttrs } {
+    let out = Listing {}
+    let dir = std.os.DirFd.open_dir(path) catch { _ => return out }
+    defer std.os.DirFd.close_quiet(move dir)
+    let own = dir.borrow().fstat() catch { _ => return out }
+    out.dev = std.sys.stat_dev(own)
+    let files: Vec<Entry> = []
+    if !read_entries(dir.borrow().raw_fd(), mut out, mut files) { return Listing {} }
+    out.ok = true
+    if files.len() <= KEEP_FILES { out.files = move files; return out }
+    files.sort_by { a, b => by_size(a.size, b.size) }
+    for i in 0..files.len() {
+        if i < KEEP_FILES { out.files.push(Entry { name: files[i].name.clone(), size: files[i].size, ino: files[i].ino }) }
+        else { out.rest_size += files[i].size; out.rest_files += 1 }
+    }
+    out
+}
+
+priv fn open_saved(file: str, root: str, disk: u64) -> Option<Saved> needs { std.sys.Fs, Events, std.sys.Clock } {
+    let raw = std.sys.Fs.read(file) catch { _ => return .None }
+    let saved = decode(raw, root) catch { _ => return .None }
+    if saved.mark.log != log_name(disk) || saved.mark.full_at + FULL_EVERY_S < now_s() { return .None }
+    .Some(move saved)
+}
+
+priv fn write_save(file: str, bytes: std.bytes.Bytes) needs { std.sys.Fs } {
+    let dir = std.path.parent(file) catch { _ => return }
+    std.sys.Fs.make_dir_all(dir) catch { _ => return }
+    // Without a saved scan the next start reads everything, so a failure here needs no message.
+    std.sys.Fs.write_atomic(file, bytes.view_of()) catch { _ => {} }
+}
+
+priv fn answer(job: Job) -> News needs { std.os.Libc, DirAttrs, Events, std.sys.Fs, std.sys.Clock } {
+    match job.ask {
+        .Folder { .. } => .Folder { listing: read_folder(job.path) }
+        .Open { file, disk } => .Opened { saved: open_saved(file, job.path, disk) }
+        .Changes { since } => .Changed { changes: changes_since(job.path, since, REPLAY_LIMIT_NS) }
+        .Save { file, bytes } => { write_save(file, bytes); .Wrote }
+    }
+}
+
+priv fn reader(jobs: std.sync.Channel<Job>, found: std.sync.Channel<Found>) needs { std.os.Libc, DirAttrs, Events, std.sys.Fs, std.sys.Clock } {
+    while true {
+        let job = jobs.recv() catch { _ => return }
+        let news = answer(job)
+        let _ = found.send(Found { job: move job, news: move news })
+    }
+}
+
+/// Runs `body` with background readers. macOS can hold up a folder until someone answers a
+/// permission pop-up; that stops one reader, not the window.
+@inline
+pub fn with_readers(body: |std.sync.Channel<Job>, std.sync.Channel<Found>| -> ()) needs { std.os.Libc, DirAttrs, Events, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let jobs = std.sync.Channel.unbounded<Job>()
+    let found = std.sync.Channel.unbounded<Found>()
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..READERS { tasks.push_linear(fork { reader(jobs, found) }) }
+        body(jobs, found)
+        std.sync.Channel.close(jobs)
+        tasks.drain_with { move task => task.join_ok() }
+    }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move found)
+}
+
+/// Hands waiting work to the readers and adds what they found to the tree, for up to
+/// `budget_ns`. Waits up to `wait_ns` for the first answer. Answers whether anything arrived.
+pub fn Scan.pump(mut s: Scan, mut t: Tree, jobs: std.sync.Channel<Job>, found: std.sync.Channel<Found>, wait_ns: u64, budget_ns: u64) -> bool needs { Events, std.sys.Clock } {
+    let until = std.perf.now_ns() + budget_ns
+    s.hand_out(jobs)
+    let any = false
+    while s.waiting > 0 {
+        let got = if any { found.try_recv().ok() } else { found.recv_timeout(wait_ns).ok() }
+        let .Some(f) = got else { break }
+        any = true
+        if f.news is .Wrote { s.saving -= 1; continue }
+        if f.job.run != s.run { continue }
+        s.waiting -= 1
+        s.take_in(mut t, move f)
+        if s.done() { s.settle_links(mut t) }
+        s.hand_out(jobs)
+        if std.perf.now_ns() >= until { break }
+    }
+    any
+}
+
+/// Waits for saves to reach the disk before the app quits, for up to `limit_ns`.
+pub fn Scan.finish_saves(mut s: Scan, found: std.sync.Channel<Found>, limit_ns: u64) {
+    let until = std.perf.now_ns() + limit_ns
+    while s.saving > 0 && std.perf.now_ns() < until {
+        if found.recv_timeout(50_000_000).ok() is .Some(f) { if f.news is .Wrote { s.saving -= 1 } }
+    }
+}
+
+priv fn Scan.hand_out(mut s: Scan, jobs: std.sync.Channel<Job>) {
+    while true {
+        let job = s.queue.pop() catch { _ => break }
+        if jobs.try_send(move job).is_ok() { s.waiting += 1 }
+    }
+}
+
+/// Takes back work no reader has started on, before another scan begins. Saves stay.
+pub fn forget(jobs: std.sync.Channel<Job>) {
+    let saves: Vec<Job> = []
+    while jobs.try_recv().ok() is .Some(job) { if job.ask is .Save { .. } { saves.push(move job) } }
+    while (try saves.pop()).ok() is .Some(job) { let _ = jobs.try_send(move job) }
+}
+
+priv fn Scan.take_in(mut s: Scan, mut t: Tree, move f: Found) needs { Events, std.sys.Clock } {
+    let Found { job, news } = move f
+    match move news {
+        .Folder(listing) => s.merge(mut t, job, listing)
+        .Opened(saved) => {
+            if move saved is .Some(old) {
+                let Saved { tree, links, extras, mark } = move old
+                t = move tree
+                s.links = move links
+                s.extras = move extras
+                s.mark = move mark
+                s.look(t)
+            } else { s.queue.push(Job { run: s.run, node: 0, path: job.path.clone() }) }
+        }
+        .Changed(changes) => {
+            if changes is .Some(c) { s.queue_changed(mut t, c) } else { s.read_all(mut t) }
+        }
+        .Wrote => {}
+    }
+}
+
+/// Starts over when macOS can't say what changed.
+priv fn Scan.read_all(mut s: Scan, mut t: Tree) needs { Events, std.sys.Clock } {
+    t = Tree.new(t.nodes[0].name)
+    s.again = false
+    s.links = Map.new()
+    s.extras = []
+    s.mark.event = log_position(s.disk(), now_s())
+    s.mark.full_at = now_s()
+    s.queue.push(Job { run: s.run, node: 0, path: t.nodes[0].name.clone() })
+}
+
+priv fn Scan.queue_changed(mut s: Scan, mut t: Tree, c: Changes) {
+    s.fresh = Map.new()
+    s.big = Map.new()
+    let picked: Set<u64> = Set.new()
+    for path in c.whole.items_view() {
+        let id = t.find(on_root(path))
+        // A folder with another number counts as new, so everything inside is read.
+        for k in t.nodes[id].kids { t.nodes[k].ino = 0 }
+        s.read_again(t, id, mut picked)
+    }
+    for path in c.folders.items_view() { s.read_again(t, t.find(on_root(path)), mut picked) }
+    // Permission may have been given since.
+    if t.unread > 0 {
+        for id in 0..t.nodes.len() { if t.nodes[id].unread { s.read_again(t, id, mut picked) } }
+    }
+}
+
+/// The log may name the Data volume by its own mount point.
+priv fn on_root(path: str) -> str {
+    let data = "/System/Volumes/Data"
+    if path.starts_with("$data/") { path[data.len()..path.len()].clone() } else { path.clone() }
+}
+
+priv fn Scan.read_again(mut s: Scan, t: Tree, id: u64, mut picked: Set<u64>) {
+    if !picked.insert(id) { return }
+    s.queue.push(Job { run: s.run, node: id, path: t.path(id), ask: .Folder { again: true } })
+}
+
+priv fn Scan.merge(mut s: Scan, mut t: Tree, job: Job, l: Listing) {
+    let at = job.node
+    if t.nodes[at].gone { return }
+    let old: Map<str, u64> = Map.new()
+    if job.ask is .Folder(again) {
+        if again { old = t.lift(at); s.fresh.insert(at, s.round) }
+    }
+    t.set_unread(at, !l.ok)
+    if l.ok && s.devs.contains(l.dev) { s.fill(mut t, job, l, mut old) }
+    for id in old.values_view() { t.bury(id) }
+}
+
+/// Adds a listing to its folder. Subfolders still in `old` afterwards are no longer there.
+priv fn Scan.fill(mut s: Scan, mut t: Tree, job: Job, l: Listing, mut old: Map<str, u64>) {
+    let at = job.node
+    for d in l.dirs {
+        let path = join(job.path, d.name)
+        if skipped(path) { continue }
+        if old.lookup(d.name) is .Some(id) {
+            if t.nodes[id].ino == d.ino { let _ = old.remove(d.name); t.keep(at, id); continue }
+        }
+        let node = t.add(at, d.name, .Dir, 0, 0)
+        t.nodes[node].ino = d.ino
+        s.queue.push(Job { run: s.run, node, path: move path })
+    }
+    let rest_size = l.rest_size
+    let rest_files = l.rest_files
+    for f in l.files {
+        let id = t.add(at, f.name, .File, f.size, 1)
+        t.nodes[id].ino = f.ino
+    }
+    let disk: u64 = if l.dev == s.devs[0] { 0 } else { 1 }
+    for f in l.linked {
+        if !s.claim(t, LinkId { disk, ino: f.ino }, at) { continue }
+        if f.size >= BIG {
+            let id = t.add(at, f.name, .File, f.size, 1)
+            t.nodes[id].ino = f.ino
+        } else { rest_size += f.size; rest_files += 1 }
+    }
+    if rest_files > 0 { let _ = t.add(at, "smaller files", .Rest, rest_size, rest_files) }
+}
+
+/// Whether a hard-linked file should be counted in `folder`, which is so for one folder only.
+priv fn Scan.claim(mut s: Scan, t: Tree, id: LinkId, folder: u64) -> bool {
+    let mine = Holder { folder, round: s.round }
+    if s.links.lookup(id) is .Some(h) {
+        // Counted here by an earlier scan, and not yet by this one.
+        if h.folder == folder && h.round != s.round { s.links.insert(id, mine); return true }
+    } else {
+        let had: Option<u64> = if s.again { s.big_file(t, id.ino) } else { .None }
+        let .Some(first) = had else { s.links.insert(id, mine); return true }
+        // The first name was read before this file had a second one.
+        s.links.insert(id, Holder { folder: first, round: 0 })
+    }
+    s.extras.push(Extra { id, folder, round: s.round })
+    false
+}
+
+/// The folder that holds the big file with number `ino`.
+priv fn Scan.big_file(mut s: Scan, t: Tree, ino: u64) -> Option<u64> {
+    if s.big.is_empty() {
+        for id in 0..t.nodes.len() {
+            if t.nodes[id].ino != 0 && t.nodes[id].kind is .File && !t.nodes[id].gone { s.big.insert(t.nodes[id].ino, id) }
+        }
+        // Never empty again, so this runs once.
+        s.big.insert(0, 0)
+    }
+    let .Some(id) = s.big.lookup(ino) else { return .None }
+    if t.nodes[id].gone { .None } else { .Some(t.nodes[id].parent) }
+}
+
+/// Whether a folder still has the hard link it had in `round`.
+priv fn Scan.holds(s: Scan, t: Tree, folder: u64, round: u64) -> bool {
+    if t.nodes[folder].gone { return false }
+    let .Some(last) = s.fresh.lookup(folder) else { return true }
+    last == round
+}
+
+/// When the folder a hard-linked file was counted in no longer has it, reads another folder that
+/// does, so the file is counted there.
+priv fn Scan.settle_links(mut s: Scan, mut t: Tree) {
+    if !s.again || s.fresh.is_empty() { return }
+    let links: Map<LinkId, Holder> = Map.new()
+    let lost: Set<LinkId> = Set.new()
+    s.links.for_each { id, h =>
+        if s.holds(t, h.folder, h.round) { links.insert(id, h) } else { let _ = lost.insert(id) }
+    }
+    let extras: Vec<Extra> = []
+    let picked: Set<u64> = Set.new()
+    for e in s.extras {
+        if !s.holds(t, e.folder, e.round) { continue }
+        extras.push(e)
+        if lost.contains(e.id) { s.read_again(t, e.folder, mut picked) }
+    }
+    s.links = move links
+    s.extras = move extras
+    s.round += 1
+}

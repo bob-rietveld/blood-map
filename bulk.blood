@@ -1,0 +1,80 @@
+/// Reads a whole folder's names and sizes at once, instead of asking macOS about each file.
+namespace diskmap
+
+/// getattrlistbulk(2): fills `out` with one record per entry and answers how many.
+/// Safe on many threads at once: each reader passes its own folder and buffer.
+pub shareable extern service DirAttrs {
+    fn read_bulk(fd: i32, @ptr want: [u8], mut out: [u8], options: u64) -> i32 fails { std.os.Errno } = "getattrlistbulk"
+}
+
+const BULK_BYTES: u64 = 65536
+/// FSOPT_PACK_INVAL_ATTRS: keeps every field at a fixed offset.
+const PACK_ALL: u64 = 8
+/// VDIR in <sys/vnode.h>.
+const KIND_DIR: u32 = 2
+
+// Where each field sits in a record.
+const AT_ERROR: u64 = 24
+const AT_NAME: u64 = 28
+const AT_KIND: u64 = 36
+const AT_ID: u64 = 40
+const AT_LINKS: u64 = 48
+const AT_SIZE: u64 = 52
+// Folders have no link count or size.
+const DIR_MIN: u64 = 48
+const FILE_MIN: u64 = 60
+
+/// The `struct attrlist` naming the fields to fetch.
+priv fn wanted() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_le(5)
+    b.push_u16_le(0)
+    // Returned set, name, kind, file id, error.
+    b.push_u32_le(0xA200_0009)
+    b.push_u32_le(0)
+    b.push_u32_le(0)
+    // Link count, allocated size.
+    b.push_u32_le(0x5)
+    b.push_u32_le(0)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Adds the entries of the open folder `fd` to `out` and `files`. Answers false when macOS could
+/// not list the folder.
+priv fn read_entries(fd: i32, mut out: Listing, mut files: Vec<Entry>) -> bool needs { DirAttrs } {
+    let want = wanted()
+    let buf = Vec.filled<u8>(BULK_BYTES, 0)
+    while true {
+        let count = DirAttrs.read_bulk(fd, want, mut buf, PACK_ALL) catch { _ => return false }
+        if count == 0 { return true }
+        let at: u64 = 0
+        for _ in 0..count.to_u64() {
+            let len = std.bytes.load_u32_le(buf, at).to_u64()
+            if len < DIR_MIN || at + len > buf.len() { return false }
+            add_entry(buf[at..at + len], mut out, mut files)
+            at += len
+        }
+    }
+    true
+}
+
+priv fn add_entry(rec: [u8], mut out: Listing, mut files: Vec<Entry>) {
+    if std.bytes.load_u32_le(rec, AT_ERROR) != 0 { return }
+    let from = AT_NAME + std.bytes.load_u32_le(rec, AT_NAME).to_u64()
+    let end = from + std.bytes.load_u32_le(rec, AT_NAME + 4).to_u64()
+    if end > rec.len || end <= from { return }
+    // The stored length includes a closing zero byte.
+    let name = std.text.from_utf8_slice(rec[from..end - 1]) catch { _ => return }
+    let ino = std.bytes.load_u64_le(rec, AT_ID)
+    if std.bytes.load_u32_le(rec, AT_KIND) == KIND_DIR {
+        out.dirs.push(Dir { name: move name, ino })
+        return
+    }
+    if rec.len < FILE_MIN { return }
+    let size = std.bytes.load_u64_le(rec, AT_SIZE)
+    if std.bytes.load_u32_le(rec, AT_LINKS) > 1 {
+        out.linked.push(Linked { name: move name, size, ino })
+    } else {
+        files.push(Entry { name: move name, size, ino: if size >= BIG { ino } else { 0 } })
+    }
+}

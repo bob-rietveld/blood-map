@@ -1,0 +1,244 @@
+/// The scanned folder tree, kept in one flat list so sizes can be added up while a scan runs.
+namespace diskmap
+
+@derive(Copy, Eq) pub enum Kind {
+    Dir
+    File
+    /// Many smaller files in one folder, counted together.
+    Rest
+}
+
+pub struct Node {
+    pub name: str
+    pub kind: Kind
+    pub parent: u64
+    /// Bytes used on disk, including everything inside.
+    pub size: u64 = 0
+    /// Files inside, including those in subfolders.
+    pub files: u64 = 0
+    pub kids: Vec<u64> = []
+    /// The file number macOS uses, for folders and big files; 0 when not kept.
+    pub ino: u64 = 0
+    /// A folder macOS did not let us read.
+    pub unread: bool = false
+    /// Taken out of the tree by a later scan. Its number is not used again.
+    pub gone: bool = false
+}
+
+pub struct Tree {
+    /// `nodes[0]` is the scanned folder itself, and is its own parent.
+    pub nodes: Vec<Node>
+    pub unread: u64 = 0
+}
+
+pub fn Tree.new(root: str) -> Tree {
+    let nodes: Vec<Node> = []
+    nodes.push(Node { name: root.clone(), kind: .Dir, parent: 0 })
+    Tree { nodes }
+}
+
+/// Adds a node under `parent` and counts its size in every folder above it.
+pub fn Tree.add(mut t: Tree, parent: u64, name: str, kind: Kind, size: u64, files: u64) -> u64 {
+    let id = t.nodes.len()
+    t.nodes.push(Node { name: name.clone(), kind, parent, size, files })
+    t.nodes[parent].kids.push(id)
+    if size > 0 || files > 0 {
+        let at = parent
+        while true {
+            t.nodes[at].size += size
+            t.nodes[at].files += files
+            if at == 0 { break }
+            at = t.nodes[at].parent
+        }
+    }
+    id
+}
+
+/// Takes `size` and `files` off a folder and every folder above it.
+priv fn Tree.shrink(mut t: Tree, folder: u64, size: u64, files: u64) {
+    let at = folder
+    while size > 0 || files > 0 {
+        t.nodes[at].size -= size
+        t.nodes[at].files -= files
+        if at == 0 { break }
+        at = t.nodes[at].parent
+    }
+}
+
+/// Marks a node and everything inside it as gone.
+pub fn Tree.bury(mut t: Tree, id: u64) {
+    let left: Vec<u64> = [id]
+    while true {
+        let at = left.pop() catch { _ => break }
+        t.set_unread(at, false)
+        t.nodes[at].gone = true
+        for k in std.mem.take(mut t.nodes[at].kids) { left.push(k) }
+    }
+}
+
+/// Empties a folder before it is read again. Answers the subfolders it had, by name: put the ones
+/// that are still there back with `keep` and `bury` the others.
+pub fn Tree.lift(mut t: Tree, id: u64) -> Map<str, u64> {
+    let dirs: Map<str, u64> = Map.new()
+    let size = t.nodes[id].size
+    let files = t.nodes[id].files
+    for k in std.mem.take(mut t.nodes[id].kids) {
+        if t.nodes[k].kind is .Dir { dirs.insert(t.nodes[k].name.clone(), k) } else { t.nodes[k].gone = true }
+    }
+    t.shrink(id, size, files)
+    dirs
+}
+
+pub fn Tree.keep(mut t: Tree, parent: u64, id: u64) {
+    t.nodes[parent].kids.push(id)
+    let size = t.nodes[id].size
+    let files = t.nodes[id].files
+    let at = parent
+    while size > 0 || files > 0 {
+        t.nodes[at].size += size
+        t.nodes[at].files += files
+        if at == 0 { break }
+        at = t.nodes[at].parent
+    }
+}
+
+pub fn Tree.set_unread(mut t: Tree, id: u64, unread: bool) {
+    if t.nodes[id].unread == unread { return }
+    t.nodes[id].unread = unread
+    if unread { t.unread += 1 } else { t.unread -= 1 }
+}
+
+/// The folder at `path`, or the closest one above it that is in the tree.
+pub fn Tree.find(t: Tree, path: str) -> u64 {
+    let root = t.nodes[0].name.clone()
+    if !path.starts_with(root) { return 0 }
+    let at: u64 = 0
+    let below = path[root.len()..path.len()].clone()
+    for part in below.split("/") {
+        if part.is_empty() { continue }
+        let next: u64 = 0
+        for k in t.nodes[at].kids {
+            if t.nodes[k].kind is .Dir && t.nodes[k].name == part { next = k; break }
+        }
+        if next == 0 { return at }
+        at = next
+    }
+    at
+}
+
+/// The closest place to `id` that is still in the tree.
+pub fn Tree.alive(t: Tree, id: u64) -> u64 {
+    if id >= t.nodes.len() { return 0 }
+    let at = id
+    while t.nodes[at].gone { at = t.nodes[at].parent }
+    at
+}
+
+/// The `most` biggest single files anywhere inside `id`, largest first.
+pub fn Tree.biggest(t: Tree, id: u64, most: u64) -> Vec<u64> {
+    let best: Vec<u64> = []
+    let left: Vec<u64> = [id]
+    // Sizes below this can't make the list. Raised each time the list is trimmed.
+    let floor: u64 = 1
+    while true {
+        let at = left.pop() catch { _ => break }
+        for k in t.nodes[at].kids {
+            let n = t.nodes[k]
+            if n.size < floor { continue }
+            match n.kind {
+                .Dir => left.push(k)
+                .File => best.push(k)
+                .Rest => {}
+            }
+        }
+        if best.len() >= most * 8 { floor = t.trim(mut best, most) }
+    }
+    let _ = t.trim(mut best, most)
+    best
+}
+
+priv fn Tree.trim(t: Tree, mut ids: Vec<u64>, most: u64) -> u64 {
+    ids.sort_by { a, b => by_size(t.nodes[a].size, t.nodes[b].size) }
+    ids.truncate(most)
+    if ids.len() < most { 1 } else { t.nodes[ids[most - 1]].size }
+}
+
+/// The full path of a node.
+pub fn Tree.path(t: Tree, id: u64) -> str {
+    if id == 0 { return t.nodes[0].name.clone() }
+    join(t.path(t.nodes[id].parent), t.nodes[id].name)
+}
+
+pub fn join(dir: str, name: str) -> str {
+    if dir.ends_with("/") { "${dir}${name}" } else { "${dir}/${name}" }
+}
+
+/// Node ids from the scanned folder down to `id`.
+pub fn Tree.trail(t: Tree, id: u64) -> Vec<u64> {
+    let up: Vec<u64> = [id]
+    let at = id
+    while at != 0 {
+        at = t.nodes[at].parent
+        up.push(at)
+    }
+    let out: Vec<u64> = []
+    for i in 0..up.len() { out.push(up[up.len() - 1 - i]) }
+    out
+}
+
+/// Children with a size, largest first.
+pub fn Tree.largest(t: Tree, id: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in t.nodes[id].kids { if t.nodes[k].size > 0 { out.push(k) } }
+    out.sort_by { a, b => by_size(t.nodes[a].size, t.nodes[b].size) }
+    out
+}
+
+/// Skips down through folders that hold nothing but one other folder.
+pub fn Tree.unwrap(t: Tree, id: u64) -> u64 {
+    let at = id
+    while true {
+        let kids = t.largest(at)
+        if kids.len() != 1 || !(t.nodes[kids[0]].kind is .Dir) { break }
+        at = kids[0]
+    }
+    at
+}
+
+/// A size as Finder writes it: 1 KB is 1000 bytes.
+pub fn bytes_text(n: u64) -> str {
+    if n < 1000 { return "${n} bytes" }
+    let units = ["KB", "MB", "GB", "TB"]
+    let unit: u64 = 0
+    let div: u64 = 1000
+    while unit < 3 && n >= div * 1000 - div / 2 {
+        div *= 1000
+        unit += 1
+    }
+    if n >= div * 100 || unit == 0 { return "${(n + div / 2) / div} ${units[unit]}" }
+    let tenths = (n + div / 20) / (div / 10)
+    "${tenths / 10}.${tenths % 10} ${units[unit]}"
+}
+
+/// A count with thousands separators.
+pub fn count_text(n: u64) -> str {
+    let s = "${n}"
+    let out = ""
+    for i in 0..s.len() {
+        if i > 0 && (s.len() - i) % 3 == 0 { out.push(",") }
+        out.push(s[i..i + 1])
+    }
+    out
+}
+
+pub fn by_size(a: u64, b: u64) -> Ordering {
+    if a > b { .Less } else if a < b { .Greater } else { .Equal }
+}
+
+/// A length of time, such as "0.4 s", "12.3 s" or "2 min 5 s".
+pub fn seconds_text(ns: u64) -> str {
+    let tenths = ns / 100_000_000
+    if tenths < 600 { return "${tenths / 10}.${tenths % 10} s" }
+    let whole = tenths / 10
+    "${whole / 60} min ${whole % 60} s"
+}

@@ -1,0 +1,360 @@
+namespace diskmap
+
+test "sizes add up through every parent folder" {
+    let t = Tree.new("/x")
+    let a = t.add(0, "a", .Dir, 0, 0)
+    let b = t.add(a, "b", .Dir, 0, 0)
+    let f = t.add(b, "f", .File, 500, 1)
+    let _ = t.add(a, "g", .File, 100, 1)
+    let _ = t.add(0, "h", .File, 900, 1)
+    assert t.nodes[b].size == 500
+    assert t.nodes[a].size == 600
+    assert t.nodes[0].size == 1500
+    assert t.nodes[0].files == 3
+    assert t.path(f) == "/x/a/b/f"
+    assert t.trail(f).len() == 4
+    assert t.trail(f)[0] == 0
+    let kids = t.largest(0)
+    assert t.nodes[kids[0]].name == "h"
+}
+
+test "paths under the root of the disk have one slash" {
+    assert join("/", "Users") == "/Users"
+    assert join("/Users", "x") == "/Users/x"
+}
+
+test "tiles fill the area, match the sizes and do not overlap" {
+    let sizes: Vec<u64> = [600, 300, 200, 100, 50, 25, 25, 7, 3, 1]
+    let area = Rect { x: 10.0, y: 20.0, w: 640.0, h: 400.0 }
+    let rs = squarify(sizes, area)
+    assert rs.len() == sizes.len()
+    let total: f32 = 0.0
+    for i in 0..rs.len() {
+        let r = rs[i]
+        let want = sizes[i].to_f32() / 1311.0 * 640.0 * 400.0
+        assert std.f32.abs(r.w * r.h - want) < 1.0
+        total += r.w * r.h
+        assert r.x >= 9.9 && r.y >= 19.9
+        assert r.x + r.w <= 650.1 && r.y + r.h <= 420.1
+        for k in 0..i {
+            let q = rs[k]
+            let apart = r.x + r.w <= q.x + 0.05 || q.x + q.w <= r.x + 0.05
+                || r.y + r.h <= q.y + 0.05 || q.y + q.h <= r.y + 0.05
+            assert apart
+        }
+    }
+    assert std.f32.abs(total - 256000.0) < 5.0
+}
+
+test "sizes read like Finder" {
+    assert bytes_text(12) == "12 bytes"
+    assert bytes_text(4096) == "4 KB"
+    assert bytes_text(1_500_000) == "1.5 MB"
+    assert bytes_text(999_999) == "1.0 MB"
+    assert bytes_text(245_100_000_000) == "245 GB"
+    assert bytes_text(1_200_000_000_000) == "1.2 TB"
+    assert count_text(1234567) == "1,234,567"
+    assert count_text(12) == "12"
+}
+
+test "disk space comes from the df table" {
+    let (total, free) = parse_df("Filesystem 1024-blocks Used Available Capacity\n/dev/disk3s1s1   1000 600   400 60% 1 2 1% /\n")
+    assert total == 1024000
+    assert free == 409600
+    let (none, _) = parse_df("")
+    assert none == 0
+}
+
+priv fn idle() -> Scan {
+    Scan { run: 0, queue: [], devs: [], links: Map.new(), fresh: Map.new(), big: Map.new() }
+}
+
+priv fn sample() -> State {
+    let t = Tree.new("/x")
+    let big = t.add(0, "big", .Dir, 0, 0)
+    let _ = t.add(0, "movie.mov", .File, 4_000_000, 1)
+    let sub = t.add(big, "sub", .Dir, 0, 0)
+    let _ = t.add(big, "note.txt", .File, 2_000_000, 1)
+    let _ = t.add(sub, "deep.bin", .File, 6_000_000, 1)
+    State { tree: move t, scan: idle(), root: "/x", home: "/x" }
+}
+
+priv fn moves(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Open(node) => s.open(node)
+        .Pick(node) => s.pick(node)
+        .Up => s.up()
+        .Find(node) => s.find(node)
+        .CopyPath(node) => s.note = s.copy_path(node)
+        _ => {}
+    }
+    move cmds
+}
+
+/// Clicks near the bottom middle of node `id`'s tile, as a mouse would.
+priv fn click(mut w: ui.Scene<Msg>, mut s: State, id: u64) -> bool {
+    let node = ui.key("root").child("map").child("pt").index(id).child("t").index(id)
+    let .Some(r) = w.rect_of(node) else { return false }
+    let x = r.x + r.w / 2.0
+    let y = r.y + r.h - 8.0
+    w.input_with(mut s, .Down { x, y }, draw, moves)
+    w.input_with(mut s, .Up { x, y }, draw, moves)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    true
+}
+
+test "clicking tiles opens folders and selects files, and Escape goes back" {
+    let s = sample()
+    let w = ui.Scene.open<Msg>(256, 1000.0, 700.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert click(mut w, mut s, 2)
+    assert s.picked == .Some(2)
+    assert s.at == 0
+    // The inner tile "sub" wins over the block "big" around it.
+    assert click(mut w, mut s, 3)
+    assert s.at == 3
+    assert s.picked is .None
+    w.input_with(mut s, .Key { key: .Escape }, draw, moves)
+    assert s.at == 1
+    w.input_with(mut s, .Key { key: .Escape }, draw, moves)
+    assert s.at == 0
+    w.input_with(mut s, .Key { key: .Escape }, draw, moves)
+    assert s.at == 0
+}
+
+test "a folder holding only one folder shows what is inside that one" {
+    let t = Tree.new("/x")
+    let app = t.add(0, "A.app", .Dir, 0, 0)
+    let contents = t.add(app, "Contents", .Dir, 0, 0)
+    let _ = t.add(contents, "one", .File, 10, 1)
+    let _ = t.add(contents, "two", .File, 20, 1)
+    assert t.unwrap(app) == contents
+    assert t.unwrap(contents) == contents
+}
+
+test "clicks left over from before a rescan are ignored" {
+    let s = sample()
+    s.open(9999)
+    s.pick(9999)
+    assert s.at == 0
+    assert s.picked is .None
+}
+
+test "a scan of real files adds up, counts a hard link once and skips links" {
+    provide { std.sys.Host, std.os.Libc, DirAttrs, Events, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("diskmap")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Fs.create_dir("$root/in")?
+        std.sys.Fs.write("$root/in/a", Vec.filled<u8>(100_000, 7))?
+        std.sys.Fs.write("$root/b", Vec.filled<u8>(50_000, 7))?
+        let ln = std.sys.command("/bin/ln")
+        ln.args = ["$root/in/a", "$root/again"]
+        let _ = std.sys.Process.run(ln)?
+        let link = std.sys.command("/bin/ln")
+        link.args = ["-s", "/Applications", "$root/apps"]
+        let _ = std.sys.Process.run(link)?
+        let t = Tree.new(root)
+        with_readers { jobs, found =>
+            let s = Scan.start(root, 1)
+            while !s.done() { let _ = s.pump(mut t, jobs, found, 100_000_000, 1_000_000_000) }
+            assert t.unread == 0
+        }
+        let du = std.sys.command("/usr/bin/du")
+        du.args = ["-sk", root]
+        let out = std.sys.Process.run(du)?
+        let cut = out.stdout.find("\t")?
+        assert t.nodes[0].size == std.num.parse_u64(out.stdout[0..cut])? * 1024
+        assert t.nodes[0].size >= 150_000 && t.nodes[0].size < 200_000
+    }
+}
+
+test "a folder that never answers does not hold up the window" {
+    provide { Events, std.sys.Host } {
+        let jobs = std.sync.Channel.unbounded<Job>()
+        let found = std.sync.Channel.unbounded<Found>()
+        let t = Tree.new("/x")
+        let s = idle()
+        s.run = 1
+        s.queue.push(Job { run: 1, node: 0, path: "/x" })
+        let began = std.perf.now_ns()
+        assert !s.pump(mut t, jobs, found, 1_000_000, 30_000_000)
+        assert std.perf.now_ns() - began < 500_000_000
+        assert !s.done()
+        // The answer to an older scan is dropped.
+        let _ = found.try_send(Found { job: Job { run: 0, node: 0, path: "/x" }, news: .Folder { listing: Listing { ok: true } } })
+        assert s.pump(mut t, jobs, found, 1_000_000, 30_000_000)
+        assert s.waiting == 1
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move found)
+    }
+}
+
+test "the button and Cmd+C copy the path of the right item" {
+    let s = sample()
+    let w = ui.Scene.open<Msg>(256, 1000.0, 700.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let .Some(r) = w.rect_of(ui.key("root").child("foot").child("copy")) else { assert false; return }
+    let x = r.x + r.w / 2.0
+    let y = r.y + r.h / 2.0
+    w.input_with(mut s, .Down { x, y }, draw, moves)
+    w.input_with(mut s, .Up { x, y }, draw, moves)
+    assert s.note == "/x"
+    assert click(mut w, mut s, 2)
+    w.input_with(mut s, .Key { key: .Char { ch: 'c' }, mods: ui.Mods { cmd: true } }, draw, moves)
+    assert s.note == "/x/movie.mov"
+    let rest = s.tree.add(1, "small", .Rest, 5, 2)
+    assert s.copy_path(rest) == "/x/big"
+}
+
+test "scan times read naturally" {
+    assert seconds_text(0) == "0.0 s"
+    assert seconds_text(449_000_000) == "0.4 s"
+    assert seconds_text(12_340_000_000) == "12.3 s"
+    assert seconds_text(125_000_000_000) == "2 min 5 s"
+}
+
+priv fn sh(script: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-ec", script.clone()]
+    let _ = std.sys.Process.run(cmd)?
+}
+
+/// Every path in the tree with its size, in order, to compare two trees.
+priv fn outline(t: Tree) -> Vec<str> {
+    let out: Vec<str> = []
+    let left: Vec<u64> = [0]
+    while true {
+        let id = left.pop() catch { _ => break }
+        out.push("${t.path(id)} ${t.nodes[id].size} ${t.nodes[id].files} ${t.nodes[id].unread}")
+        for k in t.nodes[id].kids { left.push(k) }
+    }
+    out.sort()
+    out
+}
+
+test "a saved scan reads back the same, and a damaged one is refused" {
+    let t = Tree.new("/x")
+    let a = t.add(0, "a", .Dir, 0, 0)
+    t.nodes[a].ino = 77
+    let empty = t.add(a, "locked", .Dir, 0, 0)
+    t.set_unread(empty, true)
+    let _ = t.add(a, "ümlaut.bin", .File, 5_000_000_000, 1)
+    let _ = t.add(0, "smaller files", .Rest, 4096, 12)
+    let gone = t.add(0, "old", .Dir, 0, 0)
+    let _ = t.add(gone, "f", .File, 900, 1)
+    let dirs = t.lift(0)
+    t.keep(0, a)
+    t.bury(dirs.lookup("old") ?? 0)
+    let _ = t.add(0, "smaller files", .Rest, 4096, 12)
+    let links: Map<LinkId, Holder> = Map.new()
+    links.insert(LinkId { disk: 1, ino: 5 }, Holder { folder: a, round: 3 })
+    let extras: Vec<Extra> = [Extra { id: LinkId { disk: 1, ino: 5 }, folder: 0, round: 3 }]
+    let raw = encode(t, links, extras, Mark { log: "L", event: 300, full_at: 9 })
+    let back = decode(raw.view_of(), "/x")?
+    assert outline(back.tree) == outline(t)
+    assert back.tree.nodes[0].size == 5_000_004_096
+    assert back.tree.unread == 1
+    assert back.mark.event == 300 && back.mark.full_at == 9 && back.mark.log == "L"
+    let h = back.links.lookup(LinkId { disk: 1, ino: 5 }) ?? Holder { folder: 99, round: 0 }
+    assert back.tree.nodes[h.folder].name == "a"
+    assert back.extras.len() == 1 && back.extras[0].folder == 0
+    assert (try decode(raw.view_of(), "/y")).is_err()
+    // Cut short anywhere, the file is refused and nothing crashes.
+    for end in 0..raw.len() { assert (try decode(raw.view_of()[0..end], "/x")).is_err() }
+}
+
+test "an update after many kinds of changes matches a full scan" {
+    provide { std.sys.Host, std.os.Libc, DirAttrs, Events, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("diskmap")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = "${std.sys.Fs.resolve(dir.path())?}/r"
+        sh("mkdir -p $root && cd $root && mkdir -p a/deep/er b c swap/in keep && echo x > a/deep/er/f && head -c 300000 /dev/zero > b/grow
+            head -c 2000000 /dev/zero > c/big && head -c 9000 /dev/zero > a/small && ln a/small b/small && ln a/small c/small2
+            head -c 3000000 /dev/zero > a/large && ln a/large b/large && ln a/large keep/large
+            head -c 70000 /dev/zero > swap/in/old && for i in $$(seq 1 260); do echo $$i > keep/n$$i; done")?
+        with_readers { jobs, found =>
+            let t = Tree.new(root)
+            let s = Scan.start(root, 1)
+            while !s.done() { let _ = s.pump(mut t, jobs, found, 100_000_000, 1_000_000_000) }
+            let steps: Vec<str> = [
+                // A file grows without its folder changing, one appears and one goes.
+                "head -c 900000 /dev/zero >> b/grow; head -c 50000 /dev/zero > c/new; rm a/deep/er/f"
+                // The folder that counted the hard links goes, and the others still have them.
+                "rm -r a"
+                // Another folder takes over a name.
+                "mkdir other && head -c 123456 /dev/zero > other/x && rm -r swap/in && mv other swap/in"
+                // A second name for a big file that had one.
+                "ln c/big keep/big"
+                "mkdir -p n1/n2/n3 && head -c 40000 /dev/zero > n1/n2/n3/x && mv keep n1/moved && rm n1/moved/n1*"
+                "rm -r b c; mkdir lock; head -c 60000 /dev/zero > lock/x; chmod 000 lock"
+                // Folders that could not be read are tried again without a change inside.
+                "chmod 755 lock; rm n1/moved/large"
+            ]
+            for step in steps {
+                sh("cd $root; $step") catch { _ => assert false }
+                // macOS writes its log a moment after the change.
+                let same = false
+                let differs: Vec<str> = []
+                for _ in 0..40 {
+                    s.update(t, s.run + 1)
+                    while !s.done() { let _ = s.pump(mut t, jobs, found, 100_000_000, 1_000_000_000) }
+                    assert s.again
+                    let whole = Tree.new(root)
+                    let w = Scan.start(root, 1000)
+                    while !w.done() { let _ = w.pump(mut whole, jobs, found, 100_000_000, 1_000_000_000) }
+                    differs = [x.clone() for x in outline(whole) if !outline(t).contains(x)]
+                    if t.nodes[0].size == whole.nodes[0].size && t.unread == whole.unread { same = true; break }
+                    std.sys.Clock.sleep(std.time.millis(100))
+                }
+                if !same { let _ = dbg(step.clone()); let _ = dbg(differs); let _ = dbg(t.nodes[0].size) }
+                assert same
+            }
+            assert t.nodes[t.find("$root/n1/n2/n3")].name == "n3"
+            assert t.nodes[t.find("$root/a/deep")].name == root
+        }
+    }
+}
+
+test "the largest files are found anywhere in the open folder, and one click shows a file on the map" {
+    let s = sample()
+    for i in 0..3000 { let _ = s.tree.add(3, "n$i", .File, 1000 + i, 1) }
+    let top = s.tree.biggest(0, 100)
+    assert top.len() == 100
+    assert s.tree.nodes[top[0]].name == "deep.bin"
+    assert s.tree.nodes[top[1]].name == "movie.mov"
+    assert s.tree.nodes[top[2]].name == "note.txt"
+    assert s.tree.nodes[top[3]].size == 3999 && s.tree.nodes[top[99]].size == 3903
+    s.list = true
+    s.rank()
+    let w = ui.Scene.open<Msg>(1024, 1000.0, 700.0)
+    w.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let .Some(r) = w.rect_of(ui.key("root").child("map").child("list").child("file").index(top[0])) else { assert false; return }
+    let x = r.x + r.w / 2.0
+    let y = r.y + r.h / 2.0
+    w.input_with(mut s, .Down { x, y }, draw, moves)
+    w.input_with(mut s, .Up { x, y }, draw, moves)
+    assert !s.list
+    assert s.tree.nodes[s.at].name == "sub"
+    assert s.picked == .Some(top[0])
+}
+
+test "the open folder is kept through an update, or the nearest one still there" {
+    let s = sample()
+    s.at = 3
+    let dirs = s.tree.lift(1)
+    s.follow(false)
+    assert s.at == 3
+    s.tree.bury(dirs.lookup("sub") ?? 0)
+    s.follow(false)
+    assert s.at == 1
+    s.follow(true)
+    assert s.at == 0
+}

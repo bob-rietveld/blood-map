@@ -1,0 +1,31 @@
+/// Prints the largest folders under a path: `blood run diskmap.list.main -- ~/Downloads`.
+/// With a file name after it, keeps the scan there and only reads what changed the next time.
+namespace diskmap.list
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let root = if args.len() > 0 { args[0].clone() } else { "." }
+    let t = diskmap.Tree.new(root)
+    let began = std.perf.now_ns()
+    let unread: u64 = 0
+    let again = false
+    let ms: u64 = 0
+    provide { std.os.Libc, diskmap.DirAttrs, diskmap.Events, std.sys.Host, std.tasks.PoolTasks } {
+        diskmap.with_readers { jobs, found =>
+            let s = if args.len() > 1 { diskmap.Scan.resume(root, 1, args[1]) } else { diskmap.Scan.start(root, 1) }
+            while !s.done() { let _ = s.pump(mut t, jobs, found, 100_000_000, 1_000_000_000) }
+            unread = t.unread
+            again = s.again
+            ms = (std.perf.now_ns() - began) / 1_000_000
+            if args.len() > 1 {
+                s.save(t, args[1], jobs)
+                s.finish_saves(found, 60_000_000_000)
+            }
+        }
+    }
+    std.sys.Stdio.write_out("${t.nodes[0].size} bytes, ${t.nodes[0].files} files, ${t.nodes.len()} nodes, $unread unread, $ms ms${if again { ", only changes read" } else { "" }}\n")?
+    for k in t.largest(0) {
+        std.sys.Stdio.write_out("${diskmap.bytes_text(t.nodes[k].size)}\t${t.nodes[k].name}\n")?
+    }
+    0
+}

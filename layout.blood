@@ -1,0 +1,60 @@
+/// Squarified treemap layout: areas match sizes, and tiles stay close to square.
+namespace diskmap
+
+@derive(Copy) pub struct Rect { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+pub fn Rect.inset(r: Rect, by: f32, top: f32) -> Rect {
+    Rect {
+        x: r.x + by, y: r.y + top
+        w: std.num.max(r.w - by * 2.0, 0.0), h: std.num.max(r.h - top - by, 0.0)
+    }
+}
+
+/// The worst width-to-height ratio in a strip of tiles along a side of length `side`.
+priv fn worst(sum: f64, big: f64, small: f64, side: f64) -> f64 {
+    let s2 = sum * sum
+    let w2 = side * side
+    std.num.max(w2 * big / s2, s2 / (w2 * small))
+}
+
+/// Places `sizes` (largest first, all above zero) in `area`, in the same order.
+pub fn squarify(sizes: Vec<u64>, area: Rect) -> Vec<Rect> {
+    let out: Vec<Rect> = []
+    let total: u64 = 0
+    for s in sizes { total += s }
+    if total == 0 { return out }
+    let x = area.x.to_f64()
+    let y = area.y.to_f64()
+    let w = area.w.to_f64()
+    let h = area.h.to_f64()
+    let scale = w * h / total.to_f64()
+    let i: u64 = 0
+    while i < sizes.len() {
+        let side = std.num.min(w, h)
+        let big = sizes[i].to_f64() * scale
+        let sum = big
+        let end = i + 1
+        while end < sizes.len() {
+            let next = sizes[end].to_f64() * scale
+            let last = sizes[end - 1].to_f64() * scale
+            if worst(sum + next, big, next, side) > worst(sum, big, last, side) { break }
+            sum += next
+            end += 1
+        }
+        let thick = if side > 0.0 { sum / side } else { 0.0 }
+        let at: f64 = 0.0
+        for k in i..end {
+            let len = if sum > 0.0 { sizes[k].to_f64() * scale / sum * side } else { 0.0 }
+            if w >= h {
+                out.push(Rect { x: x.to_f32(), y: (y + at).to_f32(), w: thick.to_f32(), h: len.to_f32() })
+            } else {
+                out.push(Rect { x: (x + at).to_f32(), y: y.to_f32(), w: len.to_f32(), h: thick.to_f32() })
+            }
+            at += len
+        }
+        if w >= h { x += thick; w = std.num.max(w - thick, 0.0) }
+        else { y += thick; h = std.num.max(h - thick, 0.0) }
+        i = end
+    }
+    out
+}
