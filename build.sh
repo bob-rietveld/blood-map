@@ -37,7 +37,21 @@ cat > "$app/Contents/Info.plist" <<P
 </dict></plist>
 P
 if [ "${1:-}" = store ]; then
-  codesign --force --options runtime --entitlements sandbox.entitlements --sign - "$app"
+  # With an App Store profile in store/, sign with its certificate; otherwise only for trying out.
+  profile=store/embedded.provisionprofile
+  if [ -f "$profile" ] && [ -z "${STORE_ID:-}" ]; then
+    # Apple refuses files that still carry the browser's download mark, so copy only the content.
+    cat "$profile" > "$app/Contents/embedded.provisionprofile"
+    team="$(security cms -D -i "$profile" | plutil -extract TeamIdentifier.0 raw -)"
+    cp sandbox.entitlements "$work/store.entitlements"
+    /usr/libexec/PlistBuddy -c "Add :com.apple.application-identifier string $team.$id" \
+      -c "Add :com.apple.developer.team-identifier string $team" "$work/store.entitlements"
+    codesign --force --options runtime --timestamp --entitlements "$work/store.entitlements" \
+      --sign "3rd Party Mac Developer Application" "$app"
+    productbuild --component "$app" /Applications --sign "3rd Party Mac Developer Installer" "store/Blood Map.pkg"
+  else
+    codesign --force --options runtime --entitlements sandbox.entitlements --sign - "$app"
+  fi
 else
   codesign --force --sign - "$app"
 fi
