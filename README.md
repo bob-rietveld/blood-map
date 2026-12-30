@@ -17,6 +17,12 @@ Blood Map only looks. It has no way to delete or change your files.
 
 ![The largest files in /System/Library](docs/largest-files.png)
 
+## Download
+
+Get the zip from the [latest release](https://github.com/bob-rietveld/blood-map/releases/latest). You need a Mac with Apple silicon and macOS 15 or later.
+
+Drag Blood Map to your Applications folder and open it. macOS blocks it the first time, because the app isn't notarized by Apple. Click Done, then go to System Settings > Privacy & Security and click Open Anyway. You only do this once.
+
 ## Build it
 
 You need a Mac with Apple silicon, macOS 15 or later, Apple's command line tools (`xcode-select --install`) and Blood 0.0.26. The [Blood repository](https://github.com/anomalyco/blood) explains how to install it.
@@ -29,8 +35,6 @@ open "Blood Map.app"
 ```
 
 The first build downloads Blood's `ui` package. The app opens on your home folder, and macOS may ask for permission to read folders such as Documents and Downloads. Folders you don't allow are counted as "couldn't be read".
-
-The build is signed for local use only. If you send the app to someone else, macOS will block it the first time, and they can allow it under System Settings > Privacy & Security.
 
 ## Keyboard
 
