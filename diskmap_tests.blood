@@ -358,3 +358,15 @@ test "the open folder is kept through an update, or the nearest one still there"
     s.follow(true)
     assert s.at == 0
 }
+
+test "a long path keeps its root and the steps that fit" {
+    assert first_step([80.0], 300.0) == 1
+    assert first_step([80.0, 90.0, 90.0], 300.0) == 1
+    assert first_step([80.0, 90.0, 90.0, 90.0], 300.0) == 2
+    assert first_step([80.0, 90.0, 90.0], 60.0) == 2
+}
+
+test "the app finds its own bundle" {
+    assert bundle_of("/Applications/Blood Map.app/Contents/MacOS/diskmap") == "/Applications/Blood Map.app"
+    assert bundle_of("/tmp/diskmap") == ""
+}
