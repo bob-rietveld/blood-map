@@ -7,6 +7,6 @@
 *.o
 *.obj
 /diskmap
-Disk Map.app/
+*.app/
 .DS_Store
 .build.*
