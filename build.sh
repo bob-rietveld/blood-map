@@ -32,6 +32,7 @@ trap 'rm -rf "$work"' EXIT
 app="$work/Blood Map.app"
 "$kit/bin/bk" build mac --bloodkit "$kit"
 mv "build/Blood Map.app" "$app"
+cp app/logo.png "$app/Contents/Resources/logo.png"
 plutil -replace CFBundleIdentifier -string "$id" "$app/Contents/Info.plist"
 if [ "${1:-}" = store ]; then
   # With an App Store profile in store/, sign with its certificate; otherwise only for trying out.

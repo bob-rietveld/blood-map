@@ -4,7 +4,26 @@ namespace blood_map
 
 pub const PRIVACY: str = "https://github.com/bob-rietveld/blood-map/blob/main/docs/privacy.md"
 
-pub struct Data { pub at: diskmap.View, pub heard: bool, pub updates: Updates }
+/// Where the logo and the settings are: a place in the sidebar that is not on the disk.
+pub const ABOUT: str = "about"
+
+pub struct Data {
+    pub at: diskmap.View
+    pub heard: bool
+    pub updates: Updates
+    /// Light or dark, or as the Mac has it.
+    pub looks: LooksLike = .Mac
+    /// This version, and the picture of the logo in the app.
+    pub version: str = ""
+    pub logo: str = ""
+}
+
+@derive(Copy, Eq) pub enum LooksLike { Mac, Light, Dark }
+
+/// How the choice is kept between launches.
+pub fn LooksLike.word(l: LooksLike) -> str { match l { .Mac => "mac", .Light => "light", .Dark => "dark" } }
+pub fn looks_of(word: str) -> LooksLike { if word == "light" { .Light } else if word == "dark" { .Dark } else { .Mac } }
+pub fn LooksLike.mode(l: LooksLike) -> u32 { match l { .Mac => 0, .Light => 1, .Dark => 2 } }
 
 pub struct Win {
     /// The rows selected in the list of the largest files.
@@ -12,6 +31,8 @@ pub struct Win {
     /// The place where the first file was selected, which opens the inspector there. After that it
     /// stays as the person leaves it.
     pub reveal: str
+    /// The page with the logo is open instead of the map.
+    pub about: bool
 }
 
 /// What the worker is asked.
@@ -25,6 +46,8 @@ pub enum Job {
     List(bool)
     Find(u64)
     Rescan(bool)
+    /// 0 as the Mac has it, 1 light, 2 dark.
+    Wear(u32)
     Reveal(str)
 }
 
@@ -34,17 +57,22 @@ pub enum Msg {
     Copy(str)
     Privacy
     Nothing
+    About
+    /// What was kept, and what the person picks.
+    Kept(LooksLike)
+    Wear(LooksLike)
     // To the worker.
     Do(Job)
     ToUpdates(UpdateJob)
     // From the worker.
     Show(diskmap.View)
+    Me { version: str, logo: str }
     // Both: see updates.blood.
     Update(UpdateMsg)
 }
 
 pub fn init_data() -> Data { Data { at: diskmap.View {}, heard: false, updates: Updates {} } }
-pub fn init_win() -> Win { Win { rows: bloodkit.SelectionSet.new(), reveal: "" } }
+pub fn init_win() -> Win { Win { rows: bloodkit.SelectionSet.new(), reveal: "", about: false } }
 
 /// What the inspector and the commands are about: the selected file, or else the open folder.
 pub fn subject(data: Data, win: Win) -> diskmap.About {
@@ -58,14 +86,22 @@ pub fn subject(data: Data, win: Win) -> diskmap.About {
 
 pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<Msg>) {
     match move msg {
-        .Begin => { fx.work(.Do(.Start)); fx.work_on(UPDATE_LANE, .ToUpdates(.Hello)) }
+        .Begin => { fx.work(.Do(.Start)); fx.work_on(UPDATE_LANE, .ToUpdates(.Hello)); fx.defaults_get("looks", "looks") }
         .Choose => fx.open_folder("folder", "Choose a Folder to Map")
         .Copy(path) => { fx.copy_text(path); let _ = fx.notice("Path copied", "", .Nothing) }
         .Privacy => fx.open_url(PRIVACY)
         .Nothing => {}
+        .About => win.about = true
+        .Kept(looks) => { data.looks = looks; fx.work(.Do(.Wear(looks.mode()))) }
+        .Wear(looks) => { data.looks = looks; fx.defaults_set("looks", looks.word()); fx.work(.Do(.Wear(looks.mode()))) }
+        .Me { version, logo } => { data.version = move version; data.logo = move logo }
         .ToUpdates(job) => fx.work_on(UPDATE_LANE, .ToUpdates(job))
         .Update(m) => data.updates.on(move m, mut fx)
         .Do(job) => {
+            // Everything else is about the map, so it comes back. Going up from here only does that.
+            let was = win.about
+            win.about = false
+            if was && job is .Up { return }
             if job is .Pick(_) && win.reveal.is_empty() { win.reveal = data.at.place.clone() }
             fx.work(.Do(job))
         }

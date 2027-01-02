@@ -1,13 +1,14 @@
 /// Blood Map's window, on BloodKit: Apple's own sidebar, toolbar, table and inspector around the map.
 Package {
     name: "blood_map"
-    version: "0.4.0"
+    version: "0.5.0"
     caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
     deps: [
         Dep { name: "diskmap", allow_ffi: true }
         Dep { name: "bloodkit", source: .Git { url: "https://github.com/copey02/bloodkit", rev: "8b127480741cfdddd903091787d6fa3abb549bbb", path: "bloodkit" }, allow_ffi: true }
     ]
     ffi: .Some { value: Ffi {
-        symbols: ["bk_macos_live_tick", "bk_ios_app_*", "bk_app_work", "bk_reveal_in_finder"]
+        symbols: ["bk_macos_live_tick", "bk_ios_app_*", "bk_app_work", "bk_reveal_in_finder", "blood_map_looks"]
+        macos: Link { c_sources: ["native/looks.c"], libs: ["objc"] }
     } }
 }

@@ -6,6 +6,11 @@ pub shareable extern service Finder {
     fn reveal(path: [u8]) -> u32 = "bk_reveal_in_finder"
 }
 
+/// Light or dark for the whole app: native/looks.c.
+pub shareable extern service Looks {
+    fn wear(mode: u32) = "blood_map_looks"
+}
+
 /// How often the window hears from a scan that is going on.
 const NEWS_NS: u64 = 100_000_000
 
@@ -16,7 +21,7 @@ priv fn listen(w: bloodkit.Worker<Msg>, orders: std.sync.Channel<Job>) {
 }
 
 /// Carries out one thing the window asked.
-pub fn carry_out(mut s: diskmap.State, move job: Job, first: str, jobs: std.sync.Channel<diskmap.Job>) needs { std.os.Libc, std.sys.Process, std.sys.Fs, diskmap.Events, diskmap.Bookmarks, std.sys.Clock, Finder } {
+pub fn carry_out(mut s: diskmap.State, move job: Job, first: str, jobs: std.sync.Channel<diskmap.Job>) needs { std.os.Libc, std.sys.Process, std.sys.Fs, diskmap.Events, diskmap.Bookmarks, std.sys.Clock, Finder, Looks } {
     match move job {
         .Start => if s.root.is_empty() { s.visit(first, jobs) }
         .Go(place) => {
@@ -30,11 +35,12 @@ pub fn carry_out(mut s: diskmap.State, move job: Job, first: str, jobs: std.sync
         .List(on) => { s.list = on; s.rank() }
         .Find(node) => s.find(node)
         .Rescan(full) => s.rescan(full, jobs)
+        .Wear(mode) => Looks.wear(mode)
         .Reveal(path) => { let _ = Finder.reveal(std.bytes.of_str(path)) }
     }
 }
 
-pub fn work(w: bloodkit.Worker<Msg>) needs { bloodkit.Wake, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.tasks.Tasks, diskmap.DirAttrs, diskmap.Events, diskmap.Bookmarks, diskmap.Swapper, Finder } {
+pub fn work(w: bloodkit.Worker<Msg>) needs { bloodkit.Wake, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.tasks.Tasks, diskmap.DirAttrs, diskmap.Events, diskmap.Bookmarks, diskmap.Swapper, Finder, Looks } {
     if w.lane() == UPDATE_LANE { keep_updated(w); return }
     let own = std.os.env("HOME") catch { _ => "/" }
     let home = diskmap.real_home(own)
@@ -44,6 +50,7 @@ pub fn work(w: bloodkit.Worker<Msg>) needs { bloodkit.Wake, std.sys.Env, std.sys
     if !keep.is_empty() { first = std.sys.Fs.read_text(diskmap.join(keep, "last")) catch { _ => home.clone() } }
     for a in std.os.args() { if a.starts_with("/") { first = std.sys.Fs.resolve(a) catch { _ => a.clone() } } }
     let s = diskmap.State.closed(home, diskmap.join(own, "Library/Caches/local.blood.diskmap"), keep, if keep.is_empty() { [] } else { diskmap.recall(keep) })
+    w.send(.Me { version: diskmap.own_version(), logo: diskmap.join(diskmap.own_app(), "Contents/Resources/logo.png") })
     let orders = std.sync.Channel.unbounded<Job>()
     scope {
         let ears = fork { listen(w, orders) }
@@ -71,7 +78,7 @@ pub fn work(w: bloodkit.Worker<Msg>) needs { bloodkit.Wake, std.sys.Env, std.sys
 
 @export("bk_app_work")
 pub fn bk_app_work(worker_box: u64) {
-    provide { bloodkit.Wake, std.sys.Host, std.os.Libc, std.tasks.PoolTasks, diskmap.DirAttrs, diskmap.Events, diskmap.Bookmarks, diskmap.Swapper, Finder } {
+    provide { bloodkit.Wake, std.sys.Host, std.os.Libc, std.tasks.PoolTasks, diskmap.DirAttrs, diskmap.Events, diskmap.Bookmarks, diskmap.Swapper, Finder, Looks } {
         bloodkit.work_body<Msg>(worker_box, { w => work(w) })
     }
 }

@@ -16,6 +16,7 @@ A small Mac app that shows what is using space on your disk as a clickable map. 
 - **Largest files:** lists the 100 biggest files in the open folder. Double-click one to find it on the map.
 - **Saved scans:** the map opens with your last scan and reads only the folders that changed since.
 - **Copy path** and **Show in Finder** for the selected file or the open folder.
+- **Light and dark:** follows your Mac, or stays light or dark if you choose that in the toolbar, the View menu or the Blood Map page.
 - **Updates:** looks for a new version by itself and puts it in place when you quit. You can turn this off.
 
 Blood Map only looks. It has no way to delete or change your files, and nothing about them leaves your Mac ([privacy policy](docs/privacy.md)).
@@ -96,6 +97,7 @@ tools/try-update.sh                          # plays good and bad updates of the
 | `app/src/state.blood` | What the window remembers, and what a click does |
 | `app/src/worker.blood` | The thread that holds the map, reads folders and sends the window what to show |
 | `app/src/updates.blood` | What the window shows about updates, and the thread that looks for them |
+| `app/native/looks.c` | Light or dark for the whole app |
 | `state.blood` | The open folder, the selection and the running scan |
 | `view.blood` | What the window shows of that, and where the tiles go |
 | `scan.blood` | Background readers and updating a saved scan |
@@ -107,4 +109,4 @@ tools/try-update.sh                          # plays good and bad updates of the
 | `tree.blood`, `layout.blood` | The folder tree and the tile layout |
 | `list.blood` | The command-line version |
 | `tools/release.sh` | Signs and packs a release |
-| `icon.icns`, `docs/logo.svg` | The app icon and the drawing it is made from |
+| `icon.icns`, `app/logo.png`, `docs/logo.svg` | The app icon, the logo in the window, and the drawing both are made from |

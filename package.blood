@@ -1,7 +1,7 @@
 /// Blood Map's engine: scans a disk and lays out its map. The window is in `app/`.
 Package {
     name: "diskmap"
-    version: "0.4.0"
+    version: "0.5.0"
     entry: "diskmap.list.main"
     ffi: Ffi {
         symbols: ["getattrlistbulk", "FSEvent*", "CF*", "diskmap_on_events", "renamex_np"]
