@@ -1,0 +1,76 @@
+/// The map behind the window: reading a disk never holds up a click.
+namespace blood_map
+
+/// Shows a file in Finder.
+pub shareable extern service Finder {
+    fn reveal(path: [u8]) -> u32 = "bk_reveal_in_finder"
+}
+
+/// How often the window hears from a scan that is going on.
+const NEWS_NS: u64 = 100_000_000
+
+/// Passes on what the window asks, and closes `orders` when the app quits.
+priv fn listen(w: bloodkit.Worker<Msg>, orders: std.sync.Channel<Job>) {
+    while w.next() is .Some(m) { if m is .Do(job) { let _ = orders.try_send(job.clone()) } }
+    std.sync.Channel.close(orders)
+}
+
+/// Carries out one thing the window asked.
+pub fn carry_out(mut s: diskmap.State, move job: Job, first: str, jobs: std.sync.Channel<diskmap.Job>) needs { std.os.Libc, std.sys.Process, std.sys.Fs, diskmap.Events, diskmap.Bookmarks, std.sys.Clock, Finder } {
+    match move job {
+        .Start => if s.root.is_empty() { s.visit(first, jobs) }
+        .Go(place) => {
+            let root = if place == diskmap.DISK { "/" } else if place == diskmap.HOME { s.home.clone() } else { s.folder.clone() }
+            s.visit(root, jobs)
+        }
+        .Chosen(path) => s.chose(path, jobs)
+        .Open(node) => s.open(node)
+        .Pick(node) => s.pick(node)
+        .Up => s.up()
+        .List(on) => { s.list = on; s.rank() }
+        .Find(node) => s.find(node)
+        .Rescan(full) => s.rescan(full, jobs)
+        .Reveal(path) => { let _ = Finder.reveal(std.bytes.of_str(path)) }
+    }
+}
+
+pub fn work(w: bloodkit.Worker<Msg>) needs { bloodkit.Wake, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.tasks.Tasks, diskmap.DirAttrs, diskmap.Events, diskmap.Bookmarks, Finder } {
+    let own = std.os.env("HOME") catch { _ => "/" }
+    let home = diskmap.real_home(own)
+    // Only the sandbox of the App Store version gives the app a home of its own.
+    let keep = if own == home { "" } else { diskmap.join(own, "Library/Application Support/folders") }
+    let first = home.clone()
+    if !keep.is_empty() { first = std.sys.Fs.read_text(diskmap.join(keep, "last")) catch { _ => home.clone() } }
+    for a in std.os.args() { if a.starts_with("/") { first = std.sys.Fs.resolve(a) catch { _ => a.clone() } } }
+    let s = diskmap.State.closed(home, diskmap.join(own, "Library/Caches/local.blood.diskmap"), keep, if keep.is_empty() { [] } else { diskmap.recall(keep) })
+    let orders = std.sync.Channel.unbounded<Job>()
+    scope {
+        let ears = fork { listen(w, orders) }
+        diskmap.with_readers { jobs, found =>
+            let told: u64 = 0
+            while true {
+                let busy = !s.scan.done()
+                // With nothing to read it sleeps until the window asks for something.
+                let next: Option<Job> = .None
+                if busy {
+                    match orders.try_recv() { .Ok(j) => next = .Some(j), .Err(e) => if e is .Closed { break } }
+                } else { next = .Some(orders.recv() catch { _ => break }) }
+                let asked = next.is_some()
+                if move next is .Some(job) { carry_out(mut s, move job, first, jobs) }
+                if !s.scan.done() { s.step(jobs, found, if asked { 1_000_000 } else { 30_000_000 }) }
+                let now = std.perf.now_ns()
+                if asked || s.scan.done() || now - told >= NEWS_NS { told = now; w.send(.Show(s.view())) }
+            }
+            s.scan.finish_saves(found, 1_500_000_000)
+        }
+        ears.join_ok()
+    }
+    std.sync.Channel.release(move orders)
+}
+
+@export("bk_app_work")
+pub fn bk_app_work(worker_box: u64) {
+    provide { bloodkit.Wake, std.sys.Host, std.os.Libc, std.tasks.PoolTasks, diskmap.DirAttrs, diskmap.Events, diskmap.Bookmarks, Finder } {
+        bloodkit.work_body<Msg>(worker_box, { w => work(w) })
+    }
+}

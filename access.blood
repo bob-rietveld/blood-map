@@ -86,14 +86,3 @@ pub fn recall(dir: str) -> Vec<str> needs { Bookmarks, std.sys.Fs } {
     }
     out
 }
-
-/// Asks for a folder, starting at `from`. Answers nothing when the user cancels.
-pub fn ask(from: str) -> Option<str> needs { ui.desktop.Host } {
-    let got = ui.desktop.open_files(ui.desktop.OpenFileOptions {
-        title: .Some("Choose a folder to map"), prompt: .Some("Map This Folder"), directory: .Some(from.clone())
-        can_choose_files: false, can_choose_directories: true
-    }) catch { _ => return .None }
-    let .Some(paths) = got else { return .None }
-    if paths.is_empty() { return .None }
-    .Some(paths[0].clone())
-}

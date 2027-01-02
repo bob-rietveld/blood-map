@@ -1,0 +1,173 @@
+/// The open map: which folder is scanned, where in it the user is, and what is selected. The window
+/// only sees what `view.blood` makes of it.
+namespace diskmap
+
+pub struct State {
+    pub tree: Tree
+    pub scan: Scan
+    /// The scanned folder; empty until there is one.
+    pub root: str
+    pub home: str
+    pub at: u64 = 0
+    pub picked: Option<u64> = .None
+    pub run: u64 = 0
+    pub disk_total: u64 = 0
+    pub disk_free: u64 = 0
+    pub began_ns: u64 = 0
+    /// How long the scan has run; stops when it is done.
+    pub took_ns: u64 = 0
+    /// Where finished scans are kept; empty keeps none.
+    pub cache: str = ""
+    /// Whether the largest files are listed instead of the map.
+    pub list: bool = false
+    pub biggest: Vec<u64> = []
+    pub ranked_ns: u64 = 0
+    /// The last folder opened other than the home folder and the whole disk.
+    pub folder: str = ""
+    /// A folder the user asked for that the sandbox keeps closed until they choose it themselves.
+    pub wants: str = ""
+    /// Where the App Store version keeps its permissions; empty in the version that needs none.
+    pub keep: str = ""
+    /// Folders the user allowed the App Store version to read.
+    pub allowed: Vec<str> = []
+}
+
+/// Total and free bytes of the disk, from `df`.
+priv fn disk_space() -> (u64, u64) needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/df")
+    cmd.args = ["-k", "/"]
+    let out = std.sys.Process.run(cmd) catch { _ => return (0, 0) }
+    parse_df(out.stdout)
+}
+
+pub fn parse_df(text: str) -> (u64, u64) {
+    let lines = text.lines()
+    if lines.len() < 2 { return (0, 0) }
+    let cols: Vec<str> = []
+    for c in lines[1].split(" ") { if !c.is_empty() { cols.push(c.clone()) } }
+    if cols.len() < 4 { return (0, 0) }
+    let total = std.num.parse_u64(cols[1]) catch { _ => 0 }
+    let free = std.num.parse_u64(cols[3]) catch { _ => 0 }
+    if free > total { return (0, 0) }
+    (total * 1024, free * 1024)
+}
+
+/// Opens `root` from its saved scan in `cache` and reads what changed, or everything when `full`.
+pub fn State.start(root: str, home: str, cache: str, run: u64, full: bool) -> State needs { std.os.Libc, std.sys.Process, Events, std.sys.Clock } {
+    let (disk_total, disk_free) = disk_space()
+    let scan = if full || cache.is_empty() { Scan.start(root, run) } else { Scan.resume(root, run, save_path(cache, root)) }
+    State {
+        tree: Tree.new(root), scan: move scan, root: root.clone(), home: home.clone(), cache: cache.clone()
+        run, disk_total, disk_free, began_ns: std.perf.now_ns()
+    }
+}
+
+pub fn State.has(s: State, node: u64) -> bool { node < s.tree.nodes.len() && !s.tree.nodes[node].gone }
+
+/// Ignores a click on an item from before a rescan.
+pub fn State.open(mut s: State, node: u64) {
+    if !s.has(node) { return }
+    s.at = node
+    s.picked = .None
+    s.rank()
+}
+
+/// Works out the largest files again when they are on screen.
+pub fn State.rank(mut s: State) {
+    if !s.list { return }
+    s.biggest = s.tree.biggest(s.at, 100)
+    s.ranked_ns = std.perf.now_ns()
+}
+
+/// Shows a file on the map, in the folder that holds it.
+pub fn State.find(mut s: State, node: u64) {
+    if !s.has(node) { return }
+    s.list = false
+    s.at = s.tree.nodes[node].parent
+    s.picked = .Some(node)
+}
+
+/// Moves off items that a scan found to be gone. `started_over` means the tree has new numbers.
+pub fn State.follow(mut s: State, started_over: bool) {
+    s.at = if started_over { 0 } else { s.tree.alive(s.at) }
+    if s.picked is .Some(id) { if started_over || !s.has(id) { s.picked = .None } }
+    if started_over { s.biggest = [] }
+    // A long scan updates the list twice a second.
+    if s.scan.done() || std.perf.now_ns() - s.ranked_ns > 500_000_000 { s.rank() }
+    else {
+        let still: Vec<u64> = [id for id in s.biggest if s.has(id)]
+        s.biggest = move still
+    }
+}
+
+pub fn State.pick(mut s: State, node: u64) {
+    if !s.has(node) { return }
+    s.picked = if s.picked == .Some(node) { .None } else { .Some(node) }
+}
+
+/// Leaves the list or clears the selection first, then goes to the folder above.
+pub fn State.up(mut s: State) {
+    if s.list { s.list = false }
+    else if s.picked is .Some(_) { s.picked = .None }
+    else { s.at = s.tree.nodes[s.at].parent }
+}
+
+/// A map with nothing open yet.
+pub fn State.closed(home: str, cache: str, keep: str, move allowed: Vec<str>) -> State {
+    State {
+        tree: Tree.new(""), root: "", home: home.clone(), cache: cache.clone(), keep: keep.clone(), allowed: move allowed
+        scan: Scan { run: 0, queue: [], devs: [], links: Map.new(), fresh: Map.new(), big: Map.new() }
+    }
+}
+
+priv fn State.restart(mut s: State, root: str, full: bool, jobs: std.sync.Channel<Job>) needs { std.os.Libc, std.sys.Process, Events, std.sys.Clock } {
+    forget(jobs)
+    let next = State.start(root, s.home, s.cache, s.run + 1, full)
+    next.scan.saving = s.scan.saving
+    next.list = s.list
+    next.folder = s.folder.clone()
+    next.keep = s.keep.clone()
+    next.allowed = s.allowed.clone()
+    s = move next
+}
+
+/// Scans `root`, or only asks for it when the sandbox keeps it closed.
+pub fn State.visit(mut s: State, root: str, jobs: std.sync.Channel<Job>) needs { std.os.Libc, std.sys.Process, std.sys.Fs, Events, std.sys.Clock } {
+    if place_of(root, s.home) == FOLDER { s.folder = root.clone() }
+    if !s.keep.is_empty() && !covered(s.allowed, root) { s.wants = root.clone(); return }
+    s.wants = ""
+    if root == s.root { return }
+    if !s.keep.is_empty() { std.sys.write_text(join(s.keep, "last"), root) catch { _ => {} } }
+    s.restart(root, false, jobs)
+}
+
+/// Scans a folder the user chose in macOS's own picker, which also gives permission to read it.
+pub fn State.chose(mut s: State, path: str, jobs: std.sync.Channel<Job>) needs { std.os.Libc, std.sys.Process, std.sys.Fs, Events, Bookmarks, std.sys.Clock } {
+    // macOS names changed folders by their real path, so the map uses that too.
+    let root = std.sys.Fs.resolve(path) catch { _ => path.clone() }
+    if !s.keep.is_empty() { remember(s.keep, root) }
+    s.allowed.push(root.clone())
+    s.visit(root, jobs)
+}
+
+/// Reads only what changed and stays in the open folder, or reads everything again when `full`.
+pub fn State.rescan(mut s: State, full: bool, jobs: std.sync.Channel<Job>) needs { std.os.Libc, std.sys.Process, Events, std.sys.Clock } {
+    if s.root.is_empty() { return }
+    if full || !s.scan.done() || s.scan.mark.log.is_empty() { s.restart(s.root.clone(), full, jobs); return }
+    s.run += 1
+    s.began_ns = std.perf.now_ns()
+    let (total, free) = disk_space()
+    s.disk_total = total
+    s.disk_free = free
+    s.scan.update(s.tree, s.run)
+}
+
+/// Adds what the readers found, waiting up to `wait_ns` for it, and saves the scan when it is done.
+pub fn State.step(mut s: State, jobs: std.sync.Channel<Job>, found: std.sync.Channel<Found>, wait_ns: u64) needs { Events, std.sys.Clock } {
+    if s.scan.done() { return }
+    let had = s.tree.nodes.len()
+    let _ = s.scan.pump(mut s.tree, jobs, found, wait_ns, 30_000_000)
+    s.took_ns = std.perf.now_ns() - s.began_ns
+    s.follow(s.tree.nodes.len() < had)
+    if s.scan.done() && !s.cache.is_empty() { s.scan.save(s.tree, save_path(s.cache, s.root), jobs) }
+}

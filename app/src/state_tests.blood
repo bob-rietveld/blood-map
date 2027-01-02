@@ -1,0 +1,81 @@
+namespace blood_map
+
+priv fn part(id: u64, name: str, size: u64, kind: diskmap.Kind) -> diskmap.Part { diskmap.Part { id, name: name.clone(), size, kind } }
+
+/// A scanned folder with a folder and a file in it.
+priv fn sample() -> diskmap.View {
+    diskmap.View {
+        root: "/Users/ann", disk_total: 500_000_000_000, disk_free: 120_000_000_000, took_ns: 2_300_000_000
+        crumbs: [diskmap.Crumb { id: 0, name: "ann" }]
+        here: diskmap.About { id: 0, name: "ann", path: "/Users/ann", size: 9_000_000, files: 3, share: 1000 }
+        items: diskmap.Items { size: 9_000_000, count: 2, parts: [part(1, "Movies", 6_000_000, .Dir), part(2, "notes.pdf", 3_000_000, .File)] }
+        inside: [diskmap.Items { size: 6_000_000, count: 1, parts: [part(3, "trip.mov", 6_000_000, .File)] }, diskmap.Items {}]
+    }
+}
+
+priv fn asked(fx: bloodkit.Effects<Msg>) -> u64 {
+    let n: u64 = 0
+    for c in fx.cmds { if c.kind == bloodkit.UI_FX_WORK { n += 1 } }
+    n
+}
+
+test "the worker's news is shown, and the selection of another list is forgotten" {
+    let data = init_data()
+    let win = init_win()
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut data, mut win, .Begin, mut fx)
+    assert asked(fx) == 1 && win.reveal == 1
+    on(mut data, mut win, .Show(sample()), mut fx)
+    assert data.heard && subject(data, win).path == "/Users/ann"
+    let v = sample()
+    v.list = true
+    v.files = [diskmap.About { id: 7, name: "a.bin", kind: .File, path: "/Users/ann/a.bin", size: 5 }]
+    on(mut data, mut win, .Show(v.clone()), mut fx)
+    win.rows.set_single("file_7")
+    assert subject(data, win).name == "a.bin"
+    on(mut data, mut win, .Show(v), mut fx)
+    assert subject(data, win).name == "a.bin"
+    on(mut data, mut win, .Show(sample()), mut fx)
+    assert win.rows.is_empty()
+}
+
+test "the bottom line says how the scan went and what is free" {
+    let v = sample()
+    assert status_line(v) == "Scanned in 2.3 s · 120 GB free of 500 GB"
+    v.unread = 1
+    v.again = true
+    v.took_ns = 5
+    assert status_line(v) == "Updated in under 0.1 s, 1 folder couldn't be read · 120 GB free of 500 GB"
+    v.scanning = true
+    assert status_line(v) == "Checking for changes… 0.0 s · 120 GB free of 500 GB"
+}
+
+@tag("vm")
+test "every state of the page can be drawn without a fault" {
+    let picked = sample()
+    picked.picked = .Some(diskmap.About { id: 2, name: "notes.pdf", kind: .File, path: "/Users/ann/notes.pdf", size: 3_000_000, files: 1, share: 333 })
+    let list = sample()
+    list.list = true
+    list.files = [diskmap.About { id: 7, name: "a.bin", kind: .File, path: "/Users/ann/x/a.bin", folder: "/Users/ann/x", size: 5 }]
+    let scanning = diskmap.View { root: "/Users/ann", scanning: true }
+    let empty = diskmap.View { root: "/Users/ann" }
+    for v in [sample(), picked, list, scanning, empty, diskmap.View { wants: "/", place: diskmap.DISK }] {
+        // The app is for the Mac, whose four sizes and looks are the last seventh of BloodKit's list.
+        let report = bloodkit.ui_audit_app_vm_share({ => let d = init_data(); d.at = v.clone(); d.heard = true; d }, init_win, draw, on, bloodkit.UiAuditOptions {}, 6, 7)
+        assert report.texts > 0
+        assert report.profile.starts_with("mac")
+        let found: Vec<str> = ["${f.rule} in ${f.profile}, '${f.id}': ${f.detail}" for f in report.findings if f.severity == "error"]
+        assert found == []
+    }
+}
+
+@tag("vm")
+test "clicking a tile asks the worker, and the tile inside a folder wins over the folder" {
+    let data = init_data()
+    data.at = sample()
+    data.heard = true
+    let h = bloodkit.UiTestHarness.new(draw, on, data, init_win())
+    h.start()
+    assert h.click("t2") == "t2"
+    assert h.click("t3") == "t3"
+}
