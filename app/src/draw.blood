@@ -186,7 +186,7 @@ priv fn about_page(data: Data, light: bool, mut d: bloodkit.Destination<Msg>) {
             s.text("Shows what is using space on your Mac. It only looks, and never changes your files.")
             if !data.version.is_empty() { s.value("Version", data.version) }
         }
-        f.section("Appearance") { s =>
+        f.section("") { s =>
             s.segmented_changed("looks", "Appearance", data.looks.mode().to_u64(), LOOK_NAMES) { i => .Wear(LOOKS[i]) }
         }
         f.section("") { s =>
