@@ -1,0 +1,78 @@
+/// The window's side of Blood Map. The map itself lives on a worker (worker.blood), which sends a
+/// `diskmap.View` whenever something in it changes.
+namespace blood_map
+
+pub const PRIVACY: str = "https://github.com/bob-rietveld/blood-map/blob/main/docs/privacy.md"
+
+pub struct Data { pub at: diskmap.View, pub heard: bool, pub updates: Updates }
+
+pub struct Win {
+    /// The rows selected in the list of the largest files.
+    pub rows: bloodkit.SelectionSet
+    /// The place where the first file was selected, which opens the inspector there. After that it
+    /// stays as the person leaves it.
+    pub reveal: str
+}
+
+/// What the worker is asked.
+pub enum Job {
+    Start
+    Go(str)
+    Chosen(str)
+    Open(u64)
+    Pick(u64)
+    Up
+    List(bool)
+    Find(u64)
+    Rescan(bool)
+    Reveal(str)
+}
+
+pub enum Msg {
+    Begin
+    Choose
+    Copy(str)
+    Privacy
+    Nothing
+    // To the worker.
+    Do(Job)
+    ToUpdates(UpdateJob)
+    // From the worker.
+    Show(diskmap.View)
+    // Both: see updates.blood.
+    Update(UpdateMsg)
+}
+
+pub fn init_data() -> Data { Data { at: diskmap.View {}, heard: false, updates: Updates {} } }
+pub fn init_win() -> Win { Win { rows: bloodkit.SelectionSet.new(), reveal: "" } }
+
+/// What the inspector and the commands are about: the selected file, or else the open folder.
+pub fn subject(data: Data, win: Win) -> diskmap.About {
+    if data.at.list {
+        let id = win.rows.first().unwrap_or("")
+        for f in data.at.files { if id == "file_${f.id}" { return f.clone() } }
+        return data.at.here.clone()
+    }
+    data.at.picked.clone() ?? data.at.here.clone()
+}
+
+pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<Msg>) {
+    match move msg {
+        .Begin => { fx.work(.Do(.Start)); fx.work_on(UPDATE_LANE, .ToUpdates(.Hello)) }
+        .Choose => fx.open_folder("folder", "Choose a Folder to Map")
+        .Copy(path) => { fx.copy_text(path); let _ = fx.notice("Path copied", "", .Nothing) }
+        .Privacy => fx.open_url(PRIVACY)
+        .Nothing => {}
+        .ToUpdates(job) => fx.work_on(UPDATE_LANE, .ToUpdates(job))
+        .Update(m) => data.updates.on(move m, mut fx)
+        .Do(job) => {
+            if job is .Pick(_) && win.reveal.is_empty() { win.reveal = data.at.place.clone() }
+            fx.work(.Do(job))
+        }
+        .Show(view) => {
+            if view.list != data.at.list || view.here.path != data.at.here.path { win.rows.clear() }
+            data.at = move view
+            data.heard = true
+        }
+    }
+}

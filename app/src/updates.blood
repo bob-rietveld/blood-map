@@ -1,0 +1,182 @@
+/// Updates, as the window sees them, and the thread that looks for them. The checks are in `update.blood` of
+/// the engine. They run on a lane of their own, so neither the window nor the map waits for the internet.
+namespace blood_map
+
+/// The lane of BloodKit's worker that looks for updates.
+pub const UPDATE_LANE: str = "updates"
+
+/// How long after opening Blood Map first looks, how often after that, and when it tries again after a miss.
+const SOON_MS: u32 = 3_000
+const EVERY_MS: u32 = 21_600_000
+const AGAIN_MS: u32 = 1_800_000
+
+/// What the lane is asked.
+pub enum UpdateJob {
+    /// Only starts the lane.
+    Hello
+    Look
+    /// Whether a version that waits may go in place by itself when the app quits.
+    ByItself(bool)
+    Restart
+}
+
+pub enum UpdateMsg {
+    // From the menus, the strip above the page and the clock.
+    LookNow
+    LookSoon
+    Turn
+    Restart
+    Page
+    Hide
+    /// What the person chose the last time.
+    Chosen(bool)
+    // From the lane.
+    Here
+    News(diskmap.UpdateNews)
+    /// The new version is in place, or couldn't be put there.
+    Swapped(bool)
+}
+
+@derive(Copy, Eq)
+pub enum UpdateStep { None, Ready, ByHand }
+
+pub struct Updates {
+    /// Whether this copy has updates at all: the App Store version leaves them to the App Store.
+    pub here: bool = false
+    /// Looks by itself. Off until the kept choice is known.
+    pub by_itself: bool = false
+    pub busy: bool = false
+    /// The person asked, so the answer is said out loud.
+    pub asked: bool = false
+    pub step: UpdateStep = .None
+    pub version: str = ""
+    pub why: str = ""
+    /// The strip above the page was closed.
+    pub hidden: bool = false
+}
+
+priv fn say(mut fx: bloodkit.Effects<Msg>, text: str) { fx.notice_with(text, bloodkit.NoticeOptions { key: "updates" }) }
+
+priv fn Updates.look(mut u: Updates, mut fx: bloodkit.Effects<Msg>) {
+    if u.busy { return }
+    u.busy = true
+    fx.work_on(UPDATE_LANE, .ToUpdates(.Look))
+}
+
+pub fn Updates.on(mut u: Updates, move msg: UpdateMsg, mut fx: bloodkit.Effects<Msg>) {
+    match move msg {
+        .Here => { u.here = true; fx.defaults_get("updates", "updates") }
+        .Chosen(on) => u.turn(on, mut fx)
+        .Turn => {
+            fx.defaults_set("updates", if u.by_itself { "off" } else { "on" })
+            u.turn(!u.by_itself, mut fx)
+        }
+        .LookSoon => if u.by_itself { u.look(mut fx) }
+        .LookNow => {
+            u.asked = true
+            u.hidden = false
+            fx.notice_with("Looking for a new version…", bloodkit.NoticeOptions { key: "updates", spinner: true, sticky: true })
+            u.look(mut fx)
+        }
+        .News(n) => {
+            u.busy = false
+            let wait = if n is .Missed { AGAIN_MS } else { EVERY_MS }
+            if !(n is .Homemade) && u.by_itself { fx.after("updates", wait, .Update(.LookSoon)) }
+            let asked = u.asked
+            u.asked = false
+            match move n {
+                .Latest => { u.step = .None; if asked { say(mut fx, "Blood Map is up to date.") } }
+                .Homemade => if asked { say(mut fx, "This copy was built on this Mac, so it doesn't update itself.") }
+                // What was found before stays.
+                .Missed => if asked { say(mut fx, "Couldn't check for a new version. Try again later.") }
+                .Ready { version } => { u.found(.Ready, move version, "", asked, mut fx) }
+                .ByHand { version, why } => { u.found(.ByHand, move version, move why, asked, mut fx) }
+            }
+        }
+        .Restart => if u.step is .Ready && !u.busy { u.busy = true; fx.work_on(UPDATE_LANE, .ToUpdates(.Restart)) }
+        .Swapped(ok) => {
+            u.busy = false
+            if ok { fx.quit() } else { u.step = .ByHand; u.hidden = false; u.why = "It couldn't be put in place. Your version still works. You can download the new one." }
+        }
+        .Page => fx.open_url(diskmap.UPDATES_PAGE)
+        .Hide => u.hidden = true
+    }
+}
+
+priv fn Updates.turn(mut u: Updates, on: bool, mut fx: bloodkit.Effects<Msg>) {
+    u.by_itself = on
+    fx.work_on(UPDATE_LANE, .ToUpdates(.ByItself(on)))
+    if on { fx.after("updates", SOON_MS, .Update(.LookSoon)) } else { fx.cancel_timer("updates") }
+}
+
+priv fn Updates.found(mut u: Updates, step: UpdateStep, move version: str, move why: str, asked: bool, mut fx: bloodkit.Effects<Msg>) {
+    // A strip that was closed stays closed until there is something else to say.
+    if u.version != version || u.step != step { u.hidden = false }
+    u.step = step
+    u.version = move version
+    u.why = move why
+    if asked { fx.dismiss_notice("updates") }
+}
+
+/// The strip above the page while a new version waits.
+pub fn Updates.strip(u: Updates, mut d: bloodkit.Destination<Msg>) {
+    if !u.here || u.hidden { return }
+    match u.step {
+        .None => {}
+        .Ready => d.banner_ex("update", .Info, "Blood Map ${u.version} is ready", if u.by_itself { "It also goes in place when you quit." } else { "" }, "Restart to Update", .Some(.Update(.Restart)), .Some(.Update(.Hide)), "arrow.down.circle")
+        .ByHand => d.banner_ex("update", .Info, "Blood Map ${u.version} is out", u.why, "Download…", .Some(.Update(.Page)), .Some(.Update(.Hide)), "arrow.down.circle")
+    }
+}
+
+pub fn Updates.menu(u: Updates, mut m: bloodkit.MenuBarScope<Msg>) {
+    if !u.here { return }
+    m.separator()
+    if u.step is .Ready { m.item("Restart to Update", "", 0u32, !u.busy, .Update(.Restart)) }
+    m.item("Check for Updates…", "", 0u32, !u.busy, .Update(.LookNow))
+    m.checked_item("Update Automatically", "", 0u32, true, u.by_itself, .Update(.Turn))
+}
+
+/// Passes on what the window asks. When the app quits it says so to a download that is going on.
+priv fn hear_updates(w: bloodkit.Worker<Msg>, asks: std.sync.Channel<UpdateJob>, stop: std.sync.Atomic<bool>) {
+    while w.next() is .Some(m) { if m is .ToUpdates(job) { let _ = asks.try_send(job.clone()) } }
+    stop.store(true, .Release)
+    std.sync.Channel.close(asks)
+}
+
+/// The lane. It sends nothing in the sandbox of the App Store version, which then shows nothing about updates.
+pub fn keep_updated(w: bloodkit.Worker<Msg>) needs { bloodkit.Wake, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, diskmap.Swapper } {
+    let own = std.os.env("HOME") catch { _ => "" }
+    if own.is_empty() || diskmap.real_home(own) != own { return }
+    let trial_at = diskmap.test_server(std.os.env("BLOOD_MAP_TEST_UPDATE_URL") catch { _ => "" })
+    let trial = !trial_at.is_empty()
+    let from = if trial { move trial_at } else { diskmap.UPDATES.clone() }
+    let app = diskmap.own_app()
+    let dir = diskmap.join(own, "Library/Application Support/Blood Map/update")
+    w.send(.Update(.Here))
+    let asks = std.sync.Channel.unbounded<UpdateJob>()
+    let stop = std.sync.Atomic.new(false)
+    scope {
+        let ears = fork { hear_updates(w, asks, stop) }
+        let (ready, by_itself, again) = ("", false, false)
+        while true {
+            match asks.recv() catch { _ => break } {
+                .Hello => {}
+                .ByItself(on) => by_itself = on
+                .Look => if !stop.load(.Acquire) {
+                    let news = diskmap.look_for(app, dir, from, trial, stop)
+                    if news is .Ready { version } { ready = version.clone() }
+                    w.send(.Update(.News(move news)))
+                }
+                .Restart => {
+                    again = diskmap.install(app, dir, ready)
+                    if again { ready = "" }
+                    w.send(.Update(.Swapped(again)))
+                }
+            }
+        }
+        if by_itself && !ready.is_empty() { let _ = diskmap.install(app, dir, ready) }
+        if again { diskmap.open_again(app) }
+        ears.join_ok()
+    }
+    std.sync.Channel.release(move asks)
+}

@@ -1,0 +1,216 @@
+/// What the window shows of the map: plain values, cheap to hand from the worker to the window.
+namespace diskmap
+
+/// The places in the sidebar.
+pub const HOME: str = "home"
+pub const DISK: str = "disk"
+pub const FOLDER: str = "folder"
+
+pub fn place_of(root: str, home: str) -> str {
+    if root == "/" { DISK } else if root == home { HOME } else { FOLDER }
+}
+
+/// The most tiles in the open folder, and in each folder inside it.
+const MOST: u64 = 40
+const MOST_INSIDE: u64 = 30
+/// The smallest tile worth drawing, in square points.
+const LEAST: f32 = 900.0
+const LEAST_INSIDE: f32 = 260.0
+/// Room for the name of a folder above what is inside it.
+pub const HEAD: f32 = 20.0
+
+@derive(Eq) pub struct Part { pub id: u64, pub name: str, pub size: u64, pub kind: Kind }
+
+/// The largest items of a folder, with the size and number of all of them.
+@derive(Eq) pub struct Items { pub parts: Vec<Part> = [], pub size: u64 = 0, pub count: u64 = 0 }
+
+@derive(Eq) pub struct Crumb { pub id: u64, pub name: str }
+
+/// One file or folder in words.
+@derive(Eq) pub struct About {
+    pub id: u64 = 0
+    pub name: str = ""
+    pub kind: Kind = .Dir
+    pub path: str = ""
+    /// The folder that holds it.
+    pub folder: str = ""
+    pub size: u64 = 0
+    pub files: u64 = 0
+    /// Tenths of a percent of everything scanned.
+    pub share: u64 = 0
+}
+
+@derive(Eq) pub struct View {
+    pub place: str = HOME
+    pub root: str = ""
+    /// The last folder opened other than the home folder and the whole disk.
+    pub folder: str = ""
+    /// A folder to ask the user for before it can be read.
+    pub wants: str = ""
+    pub scanning: bool = false
+    /// Only changes are, or were, read.
+    pub again: bool = false
+    pub took_ns: u64 = 0
+    /// No folder has answered for a while, as when macOS waits for the person to allow one.
+    pub stuck: bool = false
+    pub unread: u64 = 0
+    pub disk_total: u64 = 0
+    pub disk_free: u64 = 0
+    pub crumbs: Vec<Crumb> = []
+    pub here: About = About {}
+    pub picked: Option<About> = .None
+    pub items: Items = Items {}
+    /// What is inside each of `items`, in the same order; empty for files.
+    pub inside: Vec<Items> = []
+    pub list: bool = false
+    pub files: Vec<About> = []
+}
+
+priv fn tile_name(t: Tree, id: u64) -> str {
+    let n = t.nodes[id]
+    if n.kind is .Rest { "${count_text(n.files)} smaller files" } else { n.name.clone() }
+}
+
+priv fn items_of(t: Tree, id: u64, most: u64) -> Items {
+    let kids = t.largest(id)
+    let out = Items { size: t.nodes[id].size, count: kids.len() }
+    for i in 0..std.num.min(kids.len(), most) {
+        let k = kids[i]
+        out.parts.push(Part { id: k, name: tile_name(t, k), size: t.nodes[k].size, kind: t.nodes[k].kind })
+    }
+    out
+}
+
+pub fn Tree.about(t: Tree, id: u64) -> About {
+    let n = t.nodes[id]
+    let all = t.nodes[0].size
+    let folder = if id == 0 { "" } else { t.path(n.parent) }
+    About {
+        id, kind: n.kind, size: n.size, files: n.files, name: if id == 0 { root_name(n.name) } else { tile_name(t, id) }
+        // A tile of grouped small files stands for its folder.
+        path: if n.kind is .Rest { folder.clone() } else { t.path(id) }, folder
+        share: if all > 0 { (n.size.to_f64() / all.to_f64() * 1000.0).to_u64() } else { 0 }
+    }
+}
+
+/// What to call the scanned folder: its own name, without the way to it.
+pub fn root_name(root: str) -> str {
+    if root == "/" { return "Whole Disk" }
+    let parts = root.split("/")
+    let last = ""
+    for p in parts { if !p.is_empty() { last = p.clone() } }
+    last
+}
+
+/// How long the readers may be quiet before the window says so.
+const STUCK_NS: u64 = 3_000_000_000
+
+pub fn State.view(s: State) -> View {
+    let v = View {
+        place: place_of(if s.wants.is_empty() { s.root } else { s.wants }, s.home), root: s.root.clone(), folder: s.folder.clone(), wants: s.wants.clone()
+        scanning: !s.scan.done(), again: s.scan.again, took_ns: s.took_ns, stuck: !s.scan.done() && s.began_ns + s.took_ns > s.heard_ns + STUCK_NS, unread: s.tree.unread
+        disk_total: s.disk_total, disk_free: s.disk_free, list: s.list
+    }
+    if s.root.is_empty() { return v }
+    for id in s.tree.trail(s.at) { v.crumbs.push(Crumb { id, name: if id == 0 { root_name(s.root) } else { s.tree.nodes[id].name.clone() } }) }
+    v.here = s.tree.about(s.at)
+    if s.picked is .Some(id) { v.picked = .Some(s.tree.about(id)) }
+    if s.list {
+        for id in s.biggest { if s.has(id) { v.files.push(s.tree.about(id)) } }
+        return v
+    }
+    v.items = items_of(s.tree, s.at, MOST)
+    for p in v.items.parts { v.inside.push(if p.kind is .Dir { items_of(s.tree, s.tree.unwrap(p.id), MOST_INSIDE) } else { Items {} }) }
+    v
+}
+
+@derive(Copy, Eq) pub enum Act { Open, Pick, Nothing }
+
+/// One tile of the map, ready to draw.
+pub struct Spot {
+    pub rect: Rect
+    /// Different for every spot, and the same while the folder stays the same.
+    pub key: str
+    pub id: u64
+    pub name: str
+    pub size: u64
+    /// Which color, by size rank in the open folder.
+    pub hue: u64
+    pub look: Look
+    pub act: Act
+}
+
+@derive(Copy, Eq) pub enum Look {
+    Plain
+    /// A folder with its contents drawn on top of it, below its name.
+    Block
+    /// Inside a block; the number makes neighbours differ a little.
+    Inner { shade: u64 }
+    /// Grouped small items.
+    Grouped
+    /// The same inside a block.
+    InnerGrouped
+}
+
+/// How many of `items` are big enough to see in `area` square points, and the size of the others.
+priv fn fitting(items: Items, area: f32, least: f32) -> (u64, u64) {
+    let n: u64 = 0
+    let left = items.size
+    for p in items.parts {
+        if p.size.to_f64() / items.size.to_f64() * area.to_f64() < least.to_f64() { break }
+        left -= p.size
+        n += 1
+    }
+    (n, left)
+}
+
+priv fn act_of(kind: Kind) -> Act { match kind { .Dir => .Open, .File => .Pick, .Rest => .Nothing } }
+
+/// Lays the map out in `w` by `h` points. Tiles come after the block they lie on.
+pub fn View.spots(v: View, w: f32, h: f32) -> Vec<Spot> {
+    let out: Vec<Spot> = []
+    if v.items.size == 0 || v.inside.len() < v.items.parts.len() { return out }
+    let (shown, left) = fitting(v.items, w * h, LEAST)
+    let sizes: Vec<u64> = [v.items.parts[i].size for i in 0..shown]
+    if left > 0 { sizes.push(left) }
+    let rects = squarify(sizes, Rect { x: 0.0, y: 0.0, w, h })
+    for i in 0..shown {
+        let p = v.items.parts[i]
+        let r = rects[i].inset(1.5, 1.5)
+        let nest = p.kind is .Dir && v.inside[i].size > 0 && r.w >= 70.0 && r.h >= 60.0
+        let look: Look = if p.kind is .Rest { .Grouped } else if nest { .Block } else { .Plain }
+        out.push(Spot { rect: r, key: "t${p.id}", id: p.id, name: p.name.clone(), size: p.size, hue: i, look, act: act_of(p.kind) })
+        if !nest { continue }
+        let room = r.inset(3.0, HEAD)
+        let (most, rest) = fitting(v.inside[i], room.w * room.h, LEAST_INSIDE)
+        let inner: Vec<u64> = [v.inside[i].parts[k].size for k in 0..most]
+        if rest > 0 { inner.push(rest) }
+        let places = squarify(inner, room)
+        for j in 0..places.len() {
+            let q = places[j].inset(1.0, 1.0)
+            if j < most {
+                let k = v.inside[i].parts[j]
+                out.push(Spot {
+                    rect: q, key: "t${k.id}", id: k.id, name: k.name.clone(), size: k.size, hue: i
+                    look: if k.kind is .Rest { .InnerGrouped } else { .Inner { shade: j % 5 } }, act: act_of(k.kind)
+                })
+            } else {
+                out.push(Spot { rect: q, key: "more${p.id}", id: p.id, name: "${count_text(v.inside[i].count - most)} more", size: rest, hue: i, look: .InnerGrouped, act: .Open })
+            }
+        }
+    }
+    if left > 0 {
+        out.push(Spot { rect: rects[shown].inset(1.5, 1.5), key: "rest", id: v.here.id, name: "${count_text(v.items.count - shown)} smaller items", size: left, hue: shown, look: .Grouped, act: .Nothing })
+    }
+    out
+}
+
+/// "12.3%", from tenths of a percent.
+pub fn share_text(share: u64) -> str { "${share / 10}.${share % 10}%" }
+
+/// `path` without the folder `base` above it; empty for `base` itself.
+pub fn below(path: str, base: str) -> str {
+    if !path.starts_with(base) { return path.clone() }
+    let rest = path[base.len()..path.len()].clone()
+    if rest.starts_with("/") { rest[1..rest.len()].clone() } else { rest }
+}

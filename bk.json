@@ -1,0 +1,17 @@
+{
+  "app": "app",
+  "name": "Blood Map",
+  "bundle_id": "local.blood.diskmap",
+  "accent": "C2263A,FF6B7A",
+  "platforms": ["macos"],
+  "mac": {
+    "version": "0.4.0",
+    "build": "1",
+    "icon": "icon.icns",
+    "category": "public.app-category.utilities",
+    "info_plist": {
+      "ITSAppUsesNonExemptEncryption": false,
+      "LSEnvironment": { "BLOOD_THREADS": "20" }
+    }
+  }
+}

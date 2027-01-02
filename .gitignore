@@ -11,3 +11,7 @@
 .DS_Store
 .build.*
 store/
+.bloodkit/
+build/
+bk_entry_gen.blood
+release/

@@ -1,0 +1,227 @@
+/// Keeping Blood Map up to date: looking for a new version, fetching and checking it, and putting it in
+/// place of this one. The window's side is in `app/src/updates.blood`.
+///
+/// Who may give an update is decided by its signature. A new version is only used when it meets the rule that
+/// macOS made from the certificate of the app that is running, so whoever gets hold of the release page can't
+/// send something else. A copy that was built without a certificate has no such rule, and stays as it is.
+namespace diskmap
+
+/// The newest release, as `tools/release.sh` describes it. The zip is beside it.
+pub const UPDATES: str = "https://github.com/bob-rietveld/blood-map/releases/latest/download/latest.json"
+pub const UPDATES_PAGE: str = "https://github.com/bob-rietveld/blood-map/releases/latest"
+
+/// More than this is something else than Blood Map.
+const MOST_BYTES: u64 = 100_000_000
+
+/// Paths end in a zero byte.
+pub shareable extern service Swapper {
+    fn rename(@ptr from: [u8], @ptr to: [u8], flags: u32) -> i32 = "renamex_np"
+}
+
+/// RENAME_SWAP: the two change places in one step, so there is an app at every moment.
+const SWAP: u32 = 2
+
+@derive(std.Json)
+pub struct Release {
+    pub version: str = ""
+    pub file: str = ""
+    pub sha256: str = ""
+    pub size: u64 = 0
+    /// The oldest macOS it runs on.
+    pub macos: str = ""
+}
+
+pub enum UpdateNews {
+    Latest
+    /// It is here and checked, and waits to be put in place.
+    Ready { version: str }
+    /// There is one, but the app can't put it in place.
+    ByHand { version: str, why: str }
+    /// This copy was built without a certificate.
+    Homemade
+    Missed
+}
+
+/// The three numbers of a version such as 1.12.0.
+pub fn version_of(s: str) -> Option<(u64, u64, u64)> {
+    let p = s.split(".")
+    if p.len() != 3 { return .None }
+    let n: Vec<u64> = []
+    for x in p {
+        if x.is_empty() || x.len() > 6 { return .None }
+        for i in 0..x.len() { if x.byte(i) < '0' || x.byte(i) > '9' { return .None } }
+        let .Some(num) = (try std.num.parse_u64(x)).ok() else { return .None }
+        n.push(num)
+    }
+    .Some((n[0], n[1], n[2]))
+}
+
+pub fn is_newer(a: str, b: str) -> bool {
+    let .Some(x) = version_of(a) else { return false }
+    let .Some(y) = version_of(b) else { return false }
+    if x.0 != y.0 { return x.0 > y.0 }
+    if x.1 != y.1 { return x.1 > y.1 }
+    x.2 > y.2
+}
+
+/// Whether a Mac with macOS `have`, such as 15.6, is new enough for `need`.
+pub fn runs_on(have: str, need: str) -> bool {
+    !is_newer(three(need), three(have))
+}
+
+priv fn three(s: str) -> str { let n = s.split(".").len(); if n == 1 { "$s.0.0" } else if n == 2 { "$s.0" } else { s.clone() } }
+
+/// What the server says about the newest release; none when it makes no sense.
+pub fn release_in(text: str) -> Option<Release> {
+    let .Some(r) = (try std.json.decode<Release>(text)).ok() else { return .None }
+    if version_of(r.version) is .None || r.file != "Blood-Map-${r.version}.zip" { return .None }
+    if r.sha256.len() != 64 || r.size == 0 || r.size > MOST_BYTES { return .None }
+    for i in 0..64 { let c = r.sha256.byte(i); if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return .None } }
+    .Some(move r)
+}
+
+/// The rule for later versions in what `codesign -d -r-` prints. An app without a certificate only has the
+/// rule that it is itself.
+pub fn rule_in(text: str) -> Option<str> {
+    for line in text.lines() {
+        let l = line.trim()
+        if !l.starts_with("designated => ") { continue }
+        let rule = l[14..l.len()].clone()
+        if rule.contains("identifier ") && rule.contains("certificate ") { return .Some(move rule) }
+    }
+    .None
+}
+
+/// The app that a program is in; empty when it isn't in one.
+pub fn app_in(me: str) -> str {
+    let tail = ".app/Contents/MacOS/Blood Map"
+    if me.ends_with(tail) { me[0..(me.len() - tail.len() + 4)].clone() } else { "" }
+}
+
+/// What a program prints, or none when it went wrong.
+priv fn told_by(program: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    let .Some(out) = (try std.sys.Process.run(cmd)).ok() else { return .None }
+    .Some(out.stdout.trim().clone())
+}
+
+priv fn did(program: str, args: Vec<str>) -> bool needs { std.sys.Process } { told_by(program, args).is_some() }
+
+priv fn rule_of(app: str) -> Option<str> needs { std.sys.Process } {
+    let .Some(text) = told_by("/usr/bin/codesign", ["-d", "-r-", app.clone()]) else { return .None }
+    rule_in(text)
+}
+
+/// The version an app says it is; empty when it says none.
+priv fn version_in(app: str) -> str needs { std.sys.Process } {
+    told_by("/usr/bin/plutil", ["-extract", "CFBundleShortVersionString", "raw", "-o", "-", "$app/Contents/Info.plist"]) ?? ""
+}
+
+/// Whether an app is whole, comes from who made this one, and is the version it should be.
+priv fn is_ours(app: str, rule: str, version: str) -> bool needs { std.sys.Process } {
+    did("/usr/bin/codesign", ["--verify", "--deep", "--strict", "-R=$rule", app.clone()]) && version_in(app) == version
+}
+
+priv fn curl_quote(s: str) -> str {
+    "\"${s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r")}\""
+}
+
+/// Settings for curl. They go to its standard input.
+pub fn update_config(url: str, to: str, most: u64, trial: bool) -> str {
+    let how = if trial { "=http" } else { "=https" }
+    "url = ${curl_quote(url)}\noutput = ${curl_quote(to)}\nlocation\nmax-redirs = 5\nproto = \"$how\"\nproto-redir = \"$how\"\nuser-agent = \"Blood Map (Mac app)\"\nfail\nsilent\nmax-filesize = $most\nconnect-timeout = 20\nspeed-limit = 1000\nspeed-time = 30\n"
+}
+
+priv fn fetch_to(url: str, to: str, most: u64, trial: bool, stop: std.sync.Atomic<bool>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/curl")
+    cmd.args = ["-q", "-K", "-"]
+    let how = std.sys.SpawnOptions.piped()
+    how.stderr = .Null
+    let .Some(child) = (try std.sys.spawn_io(cmd, how)).ok() else { return false }
+    let ok = (try child.write_all(update_config(url, to, most, trial))) is .Ok(_)
+    child.close_stdin()
+    if !ok { child.abort(); return false }
+    // It prints nothing, so this only waits for curl to end.
+    let nothing = std.bytes.Bytes.new()
+    let done = false
+    // Quitting doesn't wait for a download.
+    while !stop.load(.Acquire) {
+        let .Some(gone) = (try child.try_wait()).ok() else { break }
+        if gone is .Some(status) { done = status == .Code { code: 0 }; break }
+        // Nothing is read; when the wait itself fails, the next round asks again whether curl has ended.
+        if (try child.read_stdout_within(mut nothing, 200_000_000)) is .Err(_) { continue }
+    }
+    child.abort()
+    done
+}
+
+priv fn drop_all(path: str) needs { std.sys.Process } { let _ = did("/bin/rm", ["-rf", path.clone()]) }
+
+/// Looks for a new version than the one `app` is, and has it ready in `dir` when there is one.
+/// `trial` is for a test server on this Mac, which has no https.
+pub fn look_for(app: str, dir: str, from: str, trial: bool, stop: std.sync.Atomic<bool>) -> UpdateNews needs { std.sys.Process, std.sys.Fs } {
+    if app.is_empty() { return .Homemade }
+    let .Some(rule) = rule_of(app) else { return .Homemade }
+    if (try std.sys.Fs.make_dir_all(dir)) is .Err(_) { return .Missed }
+    let note = "$dir/latest.json"
+    if !fetch_to(from, note, 65_536, trial, stop) { return .Missed }
+    let .Some(text) = (try std.sys.Fs.read_text(note)).ok() else { return .Missed }
+    let .Some(r) = release_in(text) else { return .Missed }
+    let mine = version_in(app)
+    if version_of(mine) is .None { return .Missed }
+    if !is_newer(r.version, mine) { drop_all(dir); return .Latest }
+    let mac = told_by("/usr/bin/sw_vers", ["-productVersion"]) ?? ""
+    if !r.macos.is_empty() && !runs_on(mac, r.macos) { return .ByHand { version: r.version.clone(), why: "It needs macOS ${r.macos} or later." } }
+    // macOS runs an app from a hidden place, which can't be changed, until it is moved out of Downloads.
+    let .Some(up) = (try std.path.parent(app)).ok() else { return .Missed }
+    if app.contains("/AppTranslocation/") || !did("/bin/test", ["-w", up]) || !did("/bin/test", ["-w", app.clone()]) {
+        return .ByHand { version: r.version.clone(), why: "Blood Map can't update itself where it is now. Move it to Applications, or download the new version." }
+    }
+    let ready = "$dir/Blood Map.app"
+    if is_ours(ready, rule, r.version) { return .Ready { version: r.version.clone() } }
+    let (zip, open) = ("$dir/new.zip", "$dir/new")
+    for old in [zip.clone(), open.clone(), ready.clone()] { drop_all(old) }
+    let base = from[0..(from.len() - "latest.json".len())].clone()
+    let ok = fetch_to("$base${r.file}", zip, r.size, trial, stop) && told_by("/usr/bin/shasum", ["-a", "256", zip.clone()]) is .Some(sum) && sum.starts_with(r.sha256)
+    if ok { ok = did("/usr/bin/ditto", ["-x", "-k", zip.clone(), open.clone()]) && is_ours("$open/Blood Map.app", rule, r.version) }
+    if ok { ok = (try std.sys.Fs.rename("$open/Blood Map.app", ready)) is .Ok(_) }
+    for old in [move zip, move open] { drop_all(old) }
+    if ok { .Ready { version: r.version.clone() } } else { .Missed }
+}
+
+priv fn c_path(path: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(path) { out.push(b) }
+    out.push(0)
+    out
+}
+
+/// Puts the version that waits in `dir` in place of `app`. A running program doesn't notice: its files stay
+/// until it ends. When something goes wrong, the app that was there is still there.
+pub fn install(app: str, dir: str, version: str) -> bool needs { std.sys.Process, Swapper } {
+    if app.is_empty() || version_of(version) is .None { return false }
+    let .Some(rule) = rule_of(app) else { return false }
+    let .Some(up) = (try std.path.parent(app)).ok() else { return false }
+    // Copied first, since `dir` can be on another disk than the app. Then checked again where it is.
+    let new = "$up/.Blood Map-new.app"
+    drop_all(new)
+    let ok = did("/usr/bin/ditto", ["$dir/Blood Map.app", new.clone()]) && is_ours(new, rule, version)
+        && Swapper.rename(c_path(new), c_path(app), SWAP) == 0
+    // After the swap this is the old version, and otherwise the copy that couldn't be used.
+    drop_all(new)
+    if ok { drop_all(dir) }
+    ok
+}
+
+/// The app this program is in; empty when it isn't in one.
+pub fn own_app() -> str needs { std.sys.Process } { app_in((try std.sys.Process.self_path()).ok() ?? "") }
+
+/// Opens the app again, beside the copy that is quitting.
+pub fn open_again(app: str) needs { std.sys.Process } { let _ = did("/usr/bin/open", ["-n", app.clone()]) }
+
+/// The server of a test, from `BLOOD_MAP_TEST_UPDATE_URL`; empty when there is none. Only this Mac itself can
+/// be one, and the signature still decides.
+pub fn test_server(other: str) -> str {
+    if other.starts_with("http://127.0.0.1:") && other.ends_with("/latest.json") { other.clone() } else { "" }
+}

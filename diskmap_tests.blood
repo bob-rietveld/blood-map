@@ -79,52 +79,6 @@ priv fn sample() -> State {
     State { tree: move t, scan: idle(), root: "/x", home: "/x" }
 }
 
-priv fn moves(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
-    match move msg {
-        .Open(node) => s.open(node)
-        .Pick(node) => s.pick(node)
-        .Up => s.up()
-        .Find(node) => s.find(node)
-        .CopyPath(node) => s.note = s.copy_path(node)
-        _ => {}
-    }
-    move cmds
-}
-
-/// Clicks near the bottom middle of node `id`'s tile, as a mouse would.
-priv fn click(mut w: ui.Scene<Msg>, mut s: State, id: u64) -> bool {
-    let node = ui.key("root").child("map").child("pt").index(id).child("t").index(id)
-    let .Some(r) = w.rect_of(node) else { return false }
-    let x = r.x + r.w / 2.0
-    let y = r.y + r.h - 8.0
-    w.input_with(mut s, .Down { x, y }, draw, moves)
-    w.input_with(mut s, .Up { x, y }, draw, moves)
-    let sh = ui.FakeShell {}
-    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
-    true
-}
-
-test "clicking tiles opens folders and selects files, and Escape goes back" {
-    let s = sample()
-    let w = ui.Scene.open<Msg>(256, 1000.0, 700.0)
-    w.prefer(.Instant)
-    let sh = ui.FakeShell {}
-    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
-    assert click(mut w, mut s, 2)
-    assert s.picked == .Some(2)
-    assert s.at == 0
-    // The inner tile "sub" wins over the block "big" around it.
-    assert click(mut w, mut s, 3)
-    assert s.at == 3
-    assert s.picked is .None
-    w.input_with(mut s, .Key { key: .Escape }, draw, moves)
-    assert s.at == 1
-    w.input_with(mut s, .Key { key: .Escape }, draw, moves)
-    assert s.at == 0
-    w.input_with(mut s, .Key { key: .Escape }, draw, moves)
-    assert s.at == 0
-}
-
 test "a folder holding only one folder shows what is inside that one" {
     let t = Tree.new("/x")
     let app = t.add(0, "A.app", .Dir, 0, 0)
@@ -191,25 +145,6 @@ test "a folder that never answers does not hold up the window" {
         std.sync.Channel.release(move jobs)
         std.sync.Channel.release(move found)
     }
-}
-
-test "the button and Cmd+C copy the path of the right item" {
-    let s = sample()
-    let w = ui.Scene.open<Msg>(256, 1000.0, 700.0)
-    w.prefer(.Instant)
-    let sh = ui.FakeShell {}
-    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
-    let .Some(r) = w.rect_of(ui.key("root").child("foot").child("copy")) else { assert false; return }
-    let x = r.x + r.w / 2.0
-    let y = r.y + r.h / 2.0
-    w.input_with(mut s, .Down { x, y }, draw, moves)
-    w.input_with(mut s, .Up { x, y }, draw, moves)
-    assert s.note == "/x"
-    assert click(mut w, mut s, 2)
-    w.input_with(mut s, .Key { key: .Char { ch: 'c' }, mods: ui.Mods { cmd: true } }, draw, moves)
-    assert s.note == "/x/movie.mov"
-    let rest = s.tree.add(1, "small", .Rest, 5, 2)
-    assert s.copy_path(rest) == "/x/big"
 }
 
 test "scan times read naturally" {
@@ -321,7 +256,7 @@ test "an update after many kinds of changes matches a full scan" {
     }
 }
 
-test "the largest files are found anywhere in the open folder, and one click shows a file on the map" {
+test "the largest files are found anywhere in the open folder, and one of them can be shown on the map" {
     let s = sample()
     for i in 0..3000 { let _ = s.tree.add(3, "n$i", .File, 1000 + i, 1) }
     let top = s.tree.biggest(0, 100)
@@ -332,15 +267,10 @@ test "the largest files are found anywhere in the open folder, and one click sho
     assert s.tree.nodes[top[3]].size == 3999 && s.tree.nodes[top[99]].size == 3903
     s.list = true
     s.rank()
-    let w = ui.Scene.open<Msg>(1024, 1000.0, 700.0)
-    w.prefer(.Instant)
-    let shell = ui.FakeShell {}
-    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
-    let .Some(r) = w.rect_of(ui.key("root").child("map").child("list").child("file").index(top[0])) else { assert false; return }
-    let x = r.x + r.w / 2.0
-    let y = r.y + r.h / 2.0
-    w.input_with(mut s, .Down { x, y }, draw, moves)
-    w.input_with(mut s, .Up { x, y }, draw, moves)
+    let v = s.view()
+    assert v.files.len() == 100 && v.files[0].name == "deep.bin" && v.files[0].folder == "/x/big/sub"
+    assert v.items.parts.is_empty()
+    s.find(v.files[0].id)
     assert !s.list
     assert s.tree.nodes[s.at].name == "sub"
     assert s.picked == .Some(top[0])
@@ -359,18 +289,6 @@ test "the open folder is kept through an update, or the nearest one still there"
     assert s.at == 0
 }
 
-test "a long path keeps its root and the steps that fit" {
-    assert first_step([80.0], 300.0) == 1
-    assert first_step([80.0, 90.0, 90.0], 300.0) == 1
-    assert first_step([80.0, 90.0, 90.0, 90.0], 300.0) == 2
-    assert first_step([80.0, 90.0, 90.0], 60.0) == 2
-}
-
-test "the app finds its own bundle" {
-    assert bundle_of("/Applications/Blood Map.app/Contents/MacOS/diskmap") == "/Applications/Blood Map.app"
-    assert bundle_of("/tmp/diskmap") == ""
-}
-
 test "the sandbox still knows the real home folder" {
     assert real_home("/Users/ann/Library/Containers/some.app/Data") == "/Users/ann"
     assert real_home("/Users/ann") == "/Users/ann"
@@ -383,4 +301,85 @@ test "an allowed folder covers what is inside it and nothing beside it" {
     assert !covered(["/Users/ann"], "/")
     assert covered(["/"], "/Users/ann")
     assert !covered([], "/Users/ann")
+}
+
+test "opening folders and selecting files, and going back step by step" {
+    let s = sample()
+    s.pick(2)
+    assert s.picked == .Some(2) && s.at == 0
+    s.open(3)
+    assert s.at == 3 && s.picked is .None
+    s.up()
+    assert s.at == 1
+    s.up()
+    s.up()
+    assert s.at == 0
+    s.pick(2)
+    s.list = true
+    s.up()
+    assert !s.list && s.picked == .Some(2)
+    s.up()
+    assert s.picked is .None
+}
+
+test "the window is told the way here, the sizes and what is selected" {
+    let s = sample()
+    let v = s.view()
+    assert v.place == HOME && v.root == "/x" && v.here.size == 12_000_000 && v.here.files == 3
+    assert v.items.count == 2 && v.items.parts[0].name == "big" && v.items.parts[1].name == "movie.mov"
+    assert v.inside[0].parts[0].name == "sub" && v.inside[1].parts.is_empty()
+    s.open(3)
+    s.pick(5)
+    v = s.view()
+    assert [c.name.clone() for c in v.crumbs] == ["x", "big", "sub"]
+    let .Some(p) = v.picked else { assert false; return }
+    assert p.path == "/x/big/sub/deep.bin" && share_text(p.share) == "50.0%"
+    let rest = s.tree.add(1, "small", .Rest, 5, 2)
+    assert s.tree.about(rest).path == "/x/big" && s.tree.about(rest).name == "2 smaller files"
+}
+
+priv fn spot_named(spots: Vec<Spot>, key: str) -> Option<u64> {
+    for i in 0..spots.len() { if spots[i].key == key { return .Some(i) } }
+    .None
+}
+
+test "the map has a tile for every item that is big enough, inside the folder it is in" {
+    let s = sample()
+    for i in 0..60 { let _ = s.tree.add(0, "s$i", .File, 10_000, 1) }
+    let spots = s.view().spots(900.0, 600.0)
+    let .Some(big) = spot_named(spots, "t1") else { assert false; return }
+    let .Some(sub) = spot_named(spots, "t3") else { assert false; return }
+    assert spots[big].look is .Block && spots[big].act is .Open && big < sub
+    let a = spots[big].rect
+    let b = spots[sub].rect
+    assert b.x >= a.x && b.y >= a.y + HEAD && b.x + b.w <= a.x + a.w && b.y + b.h <= a.y + a.h
+    let .Some(movie) = spot_named(spots, "t2") else { assert false; return }
+    assert spots[movie].act is .Pick
+    // Everything that is not drawn is in the last tile.
+    let last = spots[spots.len() - 1].clone()
+    let drawn: u64 = 0
+    for p in spots { if !(p.look is .Inner { .. }) && !(p.look is .InnerGrouped) { drawn += p.size } }
+    assert last.key == "rest" && last.act is .Nothing && drawn == s.tree.nodes[0].size
+    // Nothing breaks when there is no room, or nothing to show.
+    assert View {}.spots(900.0, 600.0).is_empty()
+    let _ = s.view().spots(0.0, 0.0)
+}
+
+test "places have a name of their own" {
+    assert place_of("/", "/Users/ann") == DISK && place_of("/Users/ann", "/Users/ann") == HOME && place_of("/Users/ann/Movies", "/Users/ann") == FOLDER
+    assert root_name("/") == "Whole Disk" && root_name("/Users/ann/Movies") == "Movies"
+    assert below("/x/a/b", "/x") == "a/b" && below("/x", "/x") == "" && below("/Users", "/") == "Users"
+}
+
+test "in the sandbox a place is asked for first, and the map stays when the user goes back to it" {
+    provide { std.sys.Host, std.os.Libc, Events } {
+        let jobs = std.sync.Channel.unbounded<Job>()
+        let s = State.closed("/Users/ann", "", "/nowhere/folders", ["/Users/ann"])
+        s.root = "/Users/ann"
+        s.visit("/", jobs)
+        assert s.view().wants == "/" && s.view().place == DISK && s.root == "/Users/ann"
+        s.visit("/Users/ann", jobs)
+        assert s.view().wants == "" && s.view().place == HOME && s.run == 0
+        std.sync.Channel.release(move jobs)
+    }
 }

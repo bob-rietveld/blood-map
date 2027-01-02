@@ -10,32 +10,29 @@ if [ "${1:-}" = store ]; then
   final="store/Blood Map.app"
   id="${STORE_ID:-io.github.bob-rietveld.bloodmap}"
 fi
+# The BloodKit that app/package.blood names, in a clone of its own, or the one in the folder BLOODKIT.
+rev="$(sed -n 's/.*copey02\/bloodkit", rev: "\([0-9a-f]*\)".*/\1/p' app/package.blood)"
+kit="${BLOODKIT:-}"
+if [ -z "$kit" ]; then
+  kit="$PWD/.bloodkit"
+  if [ ! -d "$kit/.git" ]; then git clone --quiet --filter=blob:none --no-checkout https://github.com/copey02/bloodkit "$kit"; fi
+  if [ "$(git -C "$kit" rev-parse HEAD)" != "$rev" ] || [ ! -f "$kit/bin/bk" ]; then
+    git -C "$kit" cat-file -e "$rev^{commit}" 2>/dev/null || git -C "$kit" fetch --quiet origin "$rev"
+    git -C "$kit" checkout --quiet --force "$rev"
+  fi
+  # This revision names a property that only the macOS 27 SDK has. With an older SDK it is left out.
+  controls="$kit/bloodkit/mac/appkit/canvas/controls.inc"
+  if ! grep -q __MAC_OS_X_VERSION_MAX_ALLOWED "$controls"; then
+    perl -pi -e 's/^(\s*gv\.effectIsInteractive = YES;)$/#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000\n$1\n#endif/' "$controls"
+  fi
+fi
 # Built aside and swapped in, so a copy that is open keeps running.
 work="$(mktemp -d ./.build.XXXXXX)"
 trap 'rm -rf "$work"' EXIT
 app="$work/Blood Map.app"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp icon.icns "$app/Contents/Resources/icon.icns"
-blood build diskmap.main -o "$app/Contents/MacOS/diskmap"
-cat > "$app/Contents/Info.plist" <<P
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-<key>CFBundleName</key><string>Blood Map</string>
-<key>CFBundleDisplayName</key><string>Blood Map</string>
-<key>CFBundleIdentifier</key><string>$id</string>
-<key>CFBundleExecutable</key><string>diskmap</string>
-<key>CFBundleIconFile</key><string>icon</string>
-<key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.3.2</string>
-<key>CFBundleVersion</key><string>1</string>
-<key>LSMinimumSystemVersion</key><string>15.0</string>
-<key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
-<key>ITSAppUsesNonExemptEncryption</key><false/>
-<key>NSHighResolutionCapable</key><true/>
-<key>LSEnvironment</key><dict><key>BLOOD_THREADS</key><string>20</string></dict>
-</dict></plist>
-P
+"$kit/bin/bk" build mac --bloodkit "$kit"
+mv "build/Blood Map.app" "$app"
+plutil -replace CFBundleIdentifier -string "$id" "$app/Contents/Info.plist"
 if [ "${1:-}" = store ]; then
   # With an App Store profile in store/, sign with its certificate; otherwise only for trying out.
   profile=store/embedded.provisionprofile
@@ -53,6 +50,7 @@ if [ "${1:-}" = store ]; then
     codesign --force --options runtime --entitlements sandbox.entitlements --sign - "$app"
   fi
 else
+  # Good enough for this Mac. Such a copy doesn't update itself; tools/release.sh signs the one for others.
   codesign --force --sign - "$app"
 fi
 if [ -e "$final" ]; then mv "$final" "$work/old.app"; fi

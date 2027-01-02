@@ -1,0 +1,20 @@
+/// Plays one update without a window, for `tools/try-update.sh`: looks, fetches, checks and puts in place.
+/// Arguments: the app, the address on a server on this Mac, and a folder for the download.
+namespace diskmap.tryupdate
+
+pub fn main() needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() != 3 || diskmap.test_server(args[1]).is_empty() { std.sys.Stdio.write_out("no test server\n")?; return }
+    let stop = std.sync.Atomic.new(false)
+    let said = ""
+    provide { std.sys.Host, diskmap.Swapper } {
+        said = match diskmap.look_for(args[0], args[2], args[1], true, stop) {
+            .Latest => "latest"
+            .Homemade => "homemade"
+            .Missed => "missed"
+            .ByHand { version, why } => "by hand $version: $why"
+            .Ready { version } => if diskmap.install(args[0], args[2], version) { "installed $version" } else { "not installed $version" }
+        }
+    }
+    std.sys.Stdio.write_out("$said\n")?
+}
