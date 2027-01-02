@@ -24,8 +24,11 @@ test "the worker's news is shown, and the selection of another list is forgotten
     let win = init_win()
     let fx = bloodkit.Effects.new<Msg>()
     on(mut data, mut win, .Begin, mut fx)
-    assert asked(fx) == 1 && win.reveal == 1
+    assert asked(fx) == 1
     on(mut data, mut win, .Show(sample()), mut fx)
+    assert win.reveal == ""
+    on(mut data, mut win, .Do(.Pick(2)), mut fx)
+    assert asked(fx) == 2 && win.reveal == diskmap.HOME
     assert data.heard && subject(data, win).path == "/Users/ann"
     let v = sample()
     v.list = true
@@ -47,6 +50,9 @@ test "the bottom line says how the scan went and what is free" {
     v.took_ns = 5
     assert status_line(v) == "Updated in under 0.1 s, 1 folder couldn't be read · 120 GB free of 500 GB"
     v.scanning = true
+    v.stuck = true
+    assert status_line(v).starts_with("Waiting for a folder. If macOS asks for access, answer it to go on")
+    v.stuck = false
     assert status_line(v) == "Checking for changes… 0.0 s · 120 GB free of 500 GB"
 }
 

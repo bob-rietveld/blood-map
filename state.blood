@@ -16,6 +16,8 @@ pub struct State {
     pub began_ns: u64 = 0
     /// How long the scan has run; stops when it is done.
     pub took_ns: u64 = 0
+    /// When the readers last answered.
+    pub heard_ns: u64 = 0
     /// Where finished scans are kept; empty keeps none.
     pub cache: str = ""
     /// Whether the largest files are listed instead of the map.
@@ -166,8 +168,10 @@ pub fn State.rescan(mut s: State, full: bool, jobs: std.sync.Channel<Job>) needs
 pub fn State.step(mut s: State, jobs: std.sync.Channel<Job>, found: std.sync.Channel<Found>, wait_ns: u64) needs { Events, std.sys.Clock } {
     if s.scan.done() { return }
     let had = s.tree.nodes.len()
-    let _ = s.scan.pump(mut s.tree, jobs, found, wait_ns, 30_000_000)
-    s.took_ns = std.perf.now_ns() - s.began_ns
+    let any = s.scan.pump(mut s.tree, jobs, found, wait_ns, 30_000_000)
+    let now = std.perf.now_ns()
+    if any || s.heard_ns < s.began_ns { s.heard_ns = now }
+    s.took_ns = now - s.began_ns
     s.follow(s.tree.nodes.len() < had)
     if s.scan.done() && !s.cache.is_empty() { s.scan.save(s.tree, save_path(s.cache, s.root), jobs) }
 }

@@ -38,8 +38,9 @@ priv fn tile(s: diskmap.Spot, light: bool, picked: bool, mut cv: bloodkit.Canvas
     let r = s.rect
     let fill = fill_of(s, light)
     if picked {
-        cv.rect(r.x, r.y, r.w, r.h, 4.0, .Default)
-        cv.rect(r.x + 2.0, r.y + 2.0, r.w - 4.0, r.h - 4.0, 2.5, .Custom(fill))
+        // Black or white, which no tile is, so the outline shows on every color.
+        cv.rect(r.x, r.y, r.w, r.h, 4.0, .Custom(if light { bloodkit.Color.black(1.0) } else { bloodkit.Color.white(1.0) }))
+        cv.rect(r.x + 3.0, r.y + 3.0, r.w - 6.0, r.h - 6.0, 2.0, .Custom(fill))
     } else { cv.rect(r.x, r.y, r.w, r.h, 4.0, .Custom(fill)) }
     let size = diskmap.bytes_text(s.size)
     let block = s.look is .Block
@@ -54,7 +55,8 @@ priv fn tile(s: diskmap.Spot, light: bool, picked: bool, mut cv: bloodkit.Canvas
             if both { cv.text_right(size, r.x + r.w - 6.0, r.y + 3.0, 11.0, 400u32, .Custom(soft)) }
         } else {
             cv.text_fit(s.name, r.x + 6.0, r.y + 4.0, room, 11.0, 600u32, .Custom(strong))
-            cv.text_fit(size, r.x + 6.0, r.y + 18.0, room, 11.0, 400u32, .Custom(soft))
+            // Half a size says nothing, so it is left out where it doesn't fit.
+            if about_wide(size) <= room { cv.text_fit(size, r.x + 6.0, r.y + 18.0, room, 11.0, 400u32, .Custom(soft)) }
         }
     }
     let label = "${s.name}, $size"
@@ -74,6 +76,7 @@ pub fn status_line(at: diskmap.View) -> str {
     let took = if at.took_ns < 100_000_000 { "under 0.1 s" } else { diskmap.seconds_text(at.took_ns) }
     let line = if at.scanning { "${if at.again { "Checking for changes" } else { "Scanning" }}… ${diskmap.seconds_text(at.took_ns)}" }
         else { "${if at.again { "Updated" } else { "Scanned" }} in $took" }
+    if at.scanning && at.stuck { line = "Waiting for a folder. If macOS asks for access, answer it to go on" }
     if !at.scanning && at.unread > 0 { line = "$line, ${count(at.unread, "folder", "folders")} couldn't be read" }
     if at.disk_total > 0 { line = "$line · ${diskmap.bytes_text(at.disk_free)} free of ${diskmap.bytes_text(at.disk_total)}" }
     line
@@ -121,8 +124,8 @@ priv fn files(at: diskmap.View, mut win: Win, mut d: bloodkit.Destination<Msg>) 
     }
 }
 
-/// One place of the sidebar; only the open one is drawn.
-priv fn place(data: Data, mut win: Win, light: bool, mut d: bloodkit.Destination<Msg>) {
+/// One place of the sidebar. All of them are made, and only the one named `at.place` is on screen.
+priv fn place(data: Data, mut win: Win, light: bool, id: str, mut d: bloodkit.Destination<Msg>) {
     let at = data.at
     if !at.wants.is_empty() {
         d.empty_state("folder.badge.questionmark", "${if at.place == diskmap.HOME { "Home Folder" } else if at.place == diskmap.DISK { "Whole Disk" } else { "Folder" }} Not Opened Yet",
@@ -130,13 +133,14 @@ priv fn place(data: Data, mut win: Win, light: bool, mut d: bloodkit.Destination
         return
     }
     if !data.heard { return }
-    d.working(at.scanning)
+    d.working(at.scanning && id == at.place)
+    if at.crumbs.len() > 1 && id == at.place { d.title(at.here.name) }
     d.subtitle("${diskmap.bytes_text(at.here.size)} in ${count(at.here.files, "file", "files")}")
     d.tabs_changed("show", ["square.grid.2x2", "list.bullet"], ["Map", "Largest Files"], if at.list { 1 } else { 0 }) { i => .Do(.List(i == 1)) }
     d.toolbar_button_disabled("up", "Enclosing Folder", "arrow.up", .Plain, at.crumbs.len() < 2 && at.picked.is_none() && !at.list, .Do(.Up))
     d.toolbar_button("again", "Rescan", "arrow.clockwise", .Plain, .Do(.Rescan(false)))
     d.keep_detail()
-    d.show_detail(win.reveal)
+    d.show_detail(if win.reveal == id { 1 } else { 0 })
     d.detail_min_width(250.0)
     d.path_bar { b =>
         for i in 0..at.crumbs.len() {
@@ -170,6 +174,9 @@ pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
     app.menu("File") { m =>
         m.item("Choose Folder…", "o", bloodkit.MOD_CMD, true, .Choose)
         m.item("Show in Finder", "r", bloodkit.MOD_CMD | bloodkit.MOD_ALT, open, .Do(.Reveal(about.path.clone())))
+        m.separator()
+        // BloodKit makes the Help menu itself; one of our own would be a second.
+        m.item("Privacy Policy", "", 0u32, true, .Privacy)
     }
     app.menu("Edit") { m => m.item("Copy Path", "c", bloodkit.MOD_CMD | bloodkit.MOD_ALT, open, .Copy(about.path.clone())) }
     app.menu("View") { m =>
@@ -179,7 +186,6 @@ pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
         m.item("Rescan", "r", bloodkit.MOD_CMD, open, .Do(.Rescan(false)))
         m.item("Read Everything Again", "r", bloodkit.MOD_CMD | bloodkit.MOD_SHIFT, open, .Do(.Rescan(true)))
     }
-    app.menu("Help") { m => m.item("Privacy Policy", "", 0u32, true, .Privacy) }
     app.shortcut_when_not_typing("escape", 0u32, "Go Back", .Do(.Up))
     app.sidebar_footer("choose", "Choose Folder…", "folder.badge.plus", .Choose)
 
@@ -189,7 +195,7 @@ pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
     app.active_destination(mut tab)
     if tab != at.place { app.emit_once("go", .Do(.Go(tab.clone()))) }
     // bk-lint: allow draw-scan (the worker sends at most a hundred files and a screenful of tiles)
-    app.destination(diskmap.HOME, "Home", "house") { d => place(data, mut win, light, mut d) }
-    app.destination(diskmap.DISK, "Whole Disk", "internaldrive") { d => place(data, mut win, light, mut d) }
-    if !at.folder.is_empty() { app.destination(diskmap.FOLDER, diskmap.root_name(at.folder), "folder") { d => place(data, mut win, light, mut d) } }
+    app.destination(diskmap.HOME, "Home", "house") { d => place(data, mut win, light, diskmap.HOME, mut d) }
+    app.destination(diskmap.DISK, "Whole Disk", "internaldrive") { d => place(data, mut win, light, diskmap.DISK, mut d) }
+    if !at.folder.is_empty() { app.destination(diskmap.FOLDER, diskmap.root_name(at.folder), "folder") { d => place(data, mut win, light, diskmap.FOLDER, mut d) } }
 }

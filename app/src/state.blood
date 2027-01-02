@@ -9,8 +9,9 @@ pub struct Data { pub at: diskmap.View, pub heard: bool }
 pub struct Win {
     /// The rows selected in the list of the largest files.
     pub rows: bloodkit.SelectionSet
-    /// Opens the inspector each time it goes up.
-    pub reveal: u64
+    /// The place where the first file was selected, which opens the inspector there. After that it
+    /// stays as the person leaves it.
+    pub reveal: str
 }
 
 /// What the worker is asked.
@@ -40,7 +41,7 @@ pub enum Msg {
 }
 
 pub fn init_data() -> Data { Data { at: diskmap.View {}, heard: false } }
-pub fn init_win() -> Win { Win { rows: bloodkit.SelectionSet.new(), reveal: 0 } }
+pub fn init_win() -> Win { Win { rows: bloodkit.SelectionSet.new(), reveal: "" } }
 
 /// What the inspector and the commands are about: the selected file, or else the open folder.
 pub fn subject(data: Data, win: Win) -> diskmap.About {
@@ -54,12 +55,15 @@ pub fn subject(data: Data, win: Win) -> diskmap.About {
 
 pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<Msg>) {
     match move msg {
-        .Begin => { win.reveal = 1; fx.work(.Do(.Start)) }
+        .Begin => fx.work(.Do(.Start))
         .Choose => fx.open_folder("folder", "Choose a Folder to Map")
         .Copy(path) => { fx.copy_text(path); let _ = fx.notice("Path copied", "", .Nothing) }
         .Privacy => fx.open_url(PRIVACY)
         .Nothing => {}
-        .Do(job) => fx.work(.Do(job))
+        .Do(job) => {
+            if job is .Pick(_) && win.reveal.is_empty() { win.reveal = data.at.place.clone() }
+            fx.work(.Do(job))
+        }
         .Show(view) => {
             if view.list != data.at.list || view.here.path != data.at.here.path { win.rows.clear() }
             data.at = move view

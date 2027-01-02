@@ -51,6 +51,8 @@ pub const HEAD: f32 = 20.0
     /// Only changes are, or were, read.
     pub again: bool = false
     pub took_ns: u64 = 0
+    /// No folder has answered for a while, as when macOS waits for the person to allow one.
+    pub stuck: bool = false
     pub unread: u64 = 0
     pub disk_total: u64 = 0
     pub disk_free: u64 = 0
@@ -100,10 +102,13 @@ pub fn root_name(root: str) -> str {
     last
 }
 
+/// How long the readers may be quiet before the window says so.
+const STUCK_NS: u64 = 3_000_000_000
+
 pub fn State.view(s: State) -> View {
     let v = View {
         place: place_of(if s.wants.is_empty() { s.root } else { s.wants }, s.home), root: s.root.clone(), folder: s.folder.clone(), wants: s.wants.clone()
-        scanning: !s.scan.done(), again: s.scan.again, took_ns: s.took_ns, unread: s.tree.unread
+        scanning: !s.scan.done(), again: s.scan.again, took_ns: s.took_ns, stuck: !s.scan.done() && s.began_ns + s.took_ns > s.heard_ns + STUCK_NS, unread: s.tree.unread
         disk_total: s.disk_total, disk_free: s.disk_free, list: s.list
     }
     if s.root.is_empty() { return v }
