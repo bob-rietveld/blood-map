@@ -139,6 +139,7 @@ priv fn place(data: Data, mut win: Win, light: bool, id: str, mut d: bloodkit.De
     d.tabs_changed("show", ["square.grid.2x2", "list.bullet"], ["Map", "Largest Files"], if at.list { 1 } else { 0 }) { i => .Do(.List(i == 1)) }
     d.toolbar_button_disabled("up", "Enclosing Folder", "arrow.up", .Plain, at.crumbs.len() < 2 && at.picked.is_none() && !at.list, .Do(.Up))
     d.toolbar_button("again", "Rescan", "arrow.clockwise", .Plain, .Do(.Rescan(false)))
+    looks_menu(data.looks, light, mut d)
     data.updates.strip(mut d)
     d.keep_detail()
     d.show_detail(if win.reveal == id { 1 } else { 0 })
@@ -164,6 +165,37 @@ priv fn place(data: Data, mut win: Win, light: bool, id: str, mut d: bloodkit.De
     d.detail("about", "Info") { p => inspector(about, at, mut p) }
 }
 
+const LOOKS: [LooksLike; 3] = [.Mac, .Light, .Dark]
+const LOOK_NAMES: [str; 3] = ["Same as Mac", "Light", "Dark"]
+
+/// The button with light and dark, in the toolbar of every place.
+priv fn looks_menu(looks: LooksLike, light: bool, mut d: bloodkit.Destination<Msg>) {
+    d.toolbar_menu("looks", "Appearance", if light { "sun.max" } else { "moon" }) { m =>
+        for i in 0..LOOKS.len() { m.option(LOOK_NAMES[i], looks == LOOKS[i], .Wear(LOOKS[i])) }
+    }
+}
+
+/// The logo, and what can be set.
+priv fn about_page(data: Data, light: bool, mut d: bloodkit.Destination<Msg>) {
+    if !data.logo.is_empty() { d.image(data.logo) }
+    looks_menu(data.looks, light, mut d)
+    data.updates.strip(mut d)
+    if !data.logo.is_empty() { d.hero_image_fit(data.logo, 160.0, 0.0, false, "square.grid.2x2", "Blood Map logo") }
+    d.form { f =>
+        f.section("") { s =>
+            s.text("Shows what is using space on your Mac. It only looks, and never changes your files.")
+            if !data.version.is_empty() { s.value("Version", data.version) }
+        }
+        f.section("") { s =>
+            s.segmented_changed("looks", "Appearance", data.looks.mode().to_u64(), LOOK_NAMES) { i => .Wear(LOOKS[i]) }
+        }
+        f.section("") { s =>
+            if data.updates.here { s.button("check", "Check for Updates…", .Update(.LookNow)) }
+            s.button("privacy", "Privacy Policy", .Privacy)
+        }
+    }
+}
+
 pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
     app.title("Blood Map")
     app.on_startup(.Begin)
@@ -171,6 +203,7 @@ pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
     app.on_file_drop { path => .Do(.Chosen(path.clone())) }
     if app.defaults_loaded("updates") is .Some(kept) { app.emit_once("updates", .Update(.Chosen(kept != "off"))) }
     if app.defaults_missing("updates") { app.emit_once("updates", .Update(.Chosen(true))) }
+    if app.defaults_loaded("looks") is .Some(kept) { app.emit_once("looks", .Kept(looks_of(kept))) }
     let at = data.at
     let open = data.heard && at.wants.is_empty()
     let about = subject(data, win)
@@ -189,15 +222,19 @@ pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
         m.separator()
         m.item("Rescan", "r", bloodkit.MOD_CMD, open, .Do(.Rescan(false)))
         m.item("Read Everything Again", "r", bloodkit.MOD_CMD | bloodkit.MOD_SHIFT, open, .Do(.Rescan(true)))
+        m.separator()
+        for i in 0..LOOKS.len() { m.checked_item(LOOK_NAMES[i], "", 0u32, true, data.looks == LOOKS[i], .Wear(LOOKS[i])) }
     }
     app.shortcut_when_not_typing("escape", 0u32, "Go Back", .Do(.Up))
     app.sidebar_footer("choose", "Choose Folder…", "folder.badge.plus", .Choose)
 
     // Every window shows the same map, so the worker says which place is open.
     let light = app.is_light_mode()
-    let tab = at.place.clone()
+    let shown = if win.about { ABOUT } else { at.place }
+    let tab = shown.clone()
     app.active_destination(mut tab)
-    if tab != at.place { app.emit_once("go", .Do(.Go(tab.clone()))) }
+    if tab != shown { app.emit_once("go", if tab == ABOUT { .About } else { .Do(.Go(tab.clone())) }) }
+    app.destination(ABOUT, "Blood Map", "square.grid.2x2") { d => about_page(data, light, mut d) }
     // bk-lint: allow draw-scan (the worker sends at most a hundred files and a screenful of tiles)
     app.destination(diskmap.HOME, "Home", "house") { d => place(data, mut win, light, diskmap.HOME, mut d) }
     app.destination(diskmap.DISK, "Whole Disk", "internaldrive") { d => place(data, mut win, light, diskmap.DISK, mut d) }

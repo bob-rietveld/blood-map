@@ -129,3 +129,29 @@ test "a new version that can't be put in place is offered as a download" {
     on(mut data, mut win, .Update(.Swapped(false)), mut fx)
     assert data.updates.step is .ByHand && data.updates.version == "9.0.0" && !data.updates.busy
 }
+
+test "light and dark are kept, and the page with the logo makes way for the map" {
+    for l in [LooksLike.Mac, LooksLike.Light, LooksLike.Dark] { assert looks_of(l.word()) == l }
+    assert looks_of("nonsense") == .Mac
+    let data = init_data()
+    let win = init_win()
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut data, mut win, .Show(sample()), mut fx)
+    on(mut data, mut win, .About, mut fx)
+    on(mut data, mut win, .Wear(.Dark), mut fx)
+    assert win.about && data.looks == .Dark && asked(fx) == 1
+    // Escape only leaves the page; the map stays where it was.
+    on(mut data, mut win, .Do(.Up), mut fx)
+    assert !win.about && asked(fx) == 1
+    on(mut data, mut win, .About, mut fx)
+    on(mut data, mut win, .Do(.List(true)), mut fx)
+    assert !win.about && asked(fx) == 2
+}
+
+@tag("vm")
+test "the page with the logo can be drawn without a fault" {
+    let report = bloodkit.ui_audit_app_vm_share({ => let d = init_data(); d.at = sample(); d.heard = true; d.version = "1.2.3"; d.logo = "/tmp/logo.png"; d.updates.here = true; d },
+        { => let w = init_win(); w.about = true; w }, draw, on, bloodkit.UiAuditOptions {}, 6, 7)
+    let found: Vec<str> = ["${f.rule} in ${f.profile}, '${f.id}': ${f.detail}" for f in report.findings if f.severity == "error"]
+    assert found == []
+}

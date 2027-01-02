@@ -217,6 +217,9 @@ pub fn install(app: str, dir: str, version: str) -> bool needs { std.sys.Process
 /// The app this program is in; empty when it isn't in one.
 pub fn own_app() -> str needs { std.sys.Process } { app_in((try std.sys.Process.self_path()).ok() ?? "") }
 
+/// The version this program says it is; empty when it isn't in an app.
+pub fn own_version() -> str needs { std.sys.Process } { let app = own_app(); if app.is_empty() { "" } else { version_in(app) } }
+
 /// Opens the app again, beside the copy that is quitting.
 pub fn open_again(app: str) needs { std.sys.Process } { let _ = did("/usr/bin/open", ["-n", app.clone()]) }
 
