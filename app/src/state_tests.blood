@@ -24,11 +24,12 @@ test "the worker's news is shown, and the selection of another list is forgotten
     let win = init_win()
     let fx = bloodkit.Effects.new<Msg>()
     on(mut data, mut win, .Begin, mut fx)
-    assert asked(fx) == 1
+    // The map, and the lane that looks for updates.
+    assert asked(fx) == 2
     on(mut data, mut win, .Show(sample()), mut fx)
     assert win.reveal == ""
     on(mut data, mut win, .Do(.Pick(2)), mut fx)
-    assert asked(fx) == 2 && win.reveal == diskmap.HOME
+    assert asked(fx) == 3 && win.reveal == diskmap.HOME
     assert data.heard && subject(data, win).path == "/Users/ann"
     let v = sample()
     v.list = true
@@ -84,4 +85,47 @@ test "clicking a tile asks the worker, and the tile inside a folder wins over th
     h.start()
     assert h.click("t2") == "t2"
     assert h.click("t3") == "t3"
+}
+
+priv fn looks(fx: bloodkit.Effects<Msg>) -> u64 {
+    let n: u64 = 0
+    for m in fx.msgs { if m is .ToUpdates(.Look) { n += 1 } }
+    n
+}
+
+test "updates are looked for by itself, by hand, and not at all when turned off" {
+    let data = init_data()
+    let win = init_win()
+    let fx = bloodkit.Effects.new<Msg>()
+    // Nothing is known yet, so nothing is asked.
+    on(mut data, mut win, .Update(.LookSoon), mut fx)
+    assert looks(fx) == 0
+    on(mut data, mut win, .Update(.Here), mut fx)
+    on(mut data, mut win, .Update(.Chosen(true)), mut fx)
+    on(mut data, mut win, .Update(.LookSoon), mut fx)
+    on(mut data, mut win, .Update(.LookNow), mut fx)
+    assert looks(fx) == 1 && data.updates.busy
+    on(mut data, mut win, .Update(.News(.Ready { version: "9.0.0" })), mut fx)
+    assert data.updates.step is .Ready && data.updates.version == "9.0.0" && !data.updates.busy
+    // A miss later on doesn't take away what is ready, and a closed strip stays closed.
+    on(mut data, mut win, .Update(.Hide), mut fx)
+    on(mut data, mut win, .Update(.News(.Missed)), mut fx)
+    on(mut data, mut win, .Update(.News(.Ready { version: "9.0.0" })), mut fx)
+    assert data.updates.step is .Ready && data.updates.hidden
+    on(mut data, mut win, .Update(.Turn), mut fx)
+    on(mut data, mut win, .Update(.LookSoon), mut fx)
+    assert !data.updates.by_itself && looks(fx) == 1
+    on(mut data, mut win, .Update(.LookNow), mut fx)
+    assert looks(fx) == 2
+}
+
+test "a new version that can't be put in place is offered as a download" {
+    let data = init_data()
+    let win = init_win()
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut data, mut win, .Update(.Here), mut fx)
+    on(mut data, mut win, .Update(.News(.Ready { version: "9.0.0" })), mut fx)
+    on(mut data, mut win, .Update(.Restart), mut fx)
+    on(mut data, mut win, .Update(.Swapped(false)), mut fx)
+    assert data.updates.step is .ByHand && data.updates.version == "9.0.0" && !data.updates.busy
 }

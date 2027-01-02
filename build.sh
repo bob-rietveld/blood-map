@@ -50,6 +50,7 @@ if [ "${1:-}" = store ]; then
     codesign --force --options runtime --entitlements sandbox.entitlements --sign - "$app"
   fi
 else
+  # Good enough for this Mac. Such a copy doesn't update itself; tools/release.sh signs the one for others.
   codesign --force --sign - "$app"
 fi
 if [ -e "$final" ]; then mv "$final" "$work/old.app"; fi

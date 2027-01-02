@@ -4,7 +4,7 @@ namespace blood_map
 
 pub const PRIVACY: str = "https://github.com/bob-rietveld/blood-map/blob/main/docs/privacy.md"
 
-pub struct Data { pub at: diskmap.View, pub heard: bool }
+pub struct Data { pub at: diskmap.View, pub heard: bool, pub updates: Updates }
 
 pub struct Win {
     /// The rows selected in the list of the largest files.
@@ -36,11 +36,14 @@ pub enum Msg {
     Nothing
     // To the worker.
     Do(Job)
+    ToUpdates(UpdateJob)
     // From the worker.
     Show(diskmap.View)
+    // Both: see updates.blood.
+    Update(UpdateMsg)
 }
 
-pub fn init_data() -> Data { Data { at: diskmap.View {}, heard: false } }
+pub fn init_data() -> Data { Data { at: diskmap.View {}, heard: false, updates: Updates {} } }
 pub fn init_win() -> Win { Win { rows: bloodkit.SelectionSet.new(), reveal: "" } }
 
 /// What the inspector and the commands are about: the selected file, or else the open folder.
@@ -55,11 +58,13 @@ pub fn subject(data: Data, win: Win) -> diskmap.About {
 
 pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<Msg>) {
     match move msg {
-        .Begin => fx.work(.Do(.Start))
+        .Begin => { fx.work(.Do(.Start)); fx.work_on(UPDATE_LANE, .ToUpdates(.Hello)) }
         .Choose => fx.open_folder("folder", "Choose a Folder to Map")
         .Copy(path) => { fx.copy_text(path); let _ = fx.notice("Path copied", "", .Nothing) }
         .Privacy => fx.open_url(PRIVACY)
         .Nothing => {}
+        .ToUpdates(job) => fx.work_on(UPDATE_LANE, .ToUpdates(job))
+        .Update(m) => data.updates.on(move m, mut fx)
         .Do(job) => {
             if job is .Pick(_) && win.reveal.is_empty() { win.reveal = data.at.place.clone() }
             fx.work(.Do(job))

@@ -139,6 +139,7 @@ priv fn place(data: Data, mut win: Win, light: bool, id: str, mut d: bloodkit.De
     d.tabs_changed("show", ["square.grid.2x2", "list.bullet"], ["Map", "Largest Files"], if at.list { 1 } else { 0 }) { i => .Do(.List(i == 1)) }
     d.toolbar_button_disabled("up", "Enclosing Folder", "arrow.up", .Plain, at.crumbs.len() < 2 && at.picked.is_none() && !at.list, .Do(.Up))
     d.toolbar_button("again", "Rescan", "arrow.clockwise", .Plain, .Do(.Rescan(false)))
+    data.updates.strip(mut d)
     d.keep_detail()
     d.show_detail(if win.reveal == id { 1 } else { 0 })
     d.detail_min_width(250.0)
@@ -168,6 +169,8 @@ pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
     app.on_startup(.Begin)
     if app.file_opened("folder") is .Some(path) { app.emit_once("chosen", .Do(.Chosen(path))) }
     app.on_file_drop { path => .Do(.Chosen(path.clone())) }
+    if app.defaults_loaded("updates") is .Some(kept) { app.emit_once("updates", .Update(.Chosen(kept != "off"))) }
+    if app.defaults_missing("updates") { app.emit_once("updates", .Update(.Chosen(true))) }
     let at = data.at
     let open = data.heard && at.wants.is_empty()
     let about = subject(data, win)
@@ -177,6 +180,7 @@ pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
         m.separator()
         // BloodKit makes the Help menu itself; one of our own would be a second.
         m.item("Privacy Policy", "", 0u32, true, .Privacy)
+        data.updates.menu(mut m)
     }
     app.menu("Edit") { m => m.item("Copy Path", "c", bloodkit.MOD_CMD | bloodkit.MOD_ALT, open, .Copy(about.path.clone())) }
     app.menu("View") { m =>

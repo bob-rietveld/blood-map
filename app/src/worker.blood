@@ -34,7 +34,8 @@ pub fn carry_out(mut s: diskmap.State, move job: Job, first: str, jobs: std.sync
     }
 }
 
-pub fn work(w: bloodkit.Worker<Msg>) needs { bloodkit.Wake, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.tasks.Tasks, diskmap.DirAttrs, diskmap.Events, diskmap.Bookmarks, Finder } {
+pub fn work(w: bloodkit.Worker<Msg>) needs { bloodkit.Wake, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.tasks.Tasks, diskmap.DirAttrs, diskmap.Events, diskmap.Bookmarks, diskmap.Swapper, Finder } {
+    if w.lane() == UPDATE_LANE { keep_updated(w); return }
     let own = std.os.env("HOME") catch { _ => "/" }
     let home = diskmap.real_home(own)
     // Only the sandbox of the App Store version gives the app a home of its own.
@@ -70,7 +71,7 @@ pub fn work(w: bloodkit.Worker<Msg>) needs { bloodkit.Wake, std.sys.Env, std.sys
 
 @export("bk_app_work")
 pub fn bk_app_work(worker_box: u64) {
-    provide { bloodkit.Wake, std.sys.Host, std.os.Libc, std.tasks.PoolTasks, diskmap.DirAttrs, diskmap.Events, diskmap.Bookmarks, Finder } {
+    provide { bloodkit.Wake, std.sys.Host, std.os.Libc, std.tasks.PoolTasks, diskmap.DirAttrs, diskmap.Events, diskmap.Bookmarks, diskmap.Swapper, Finder } {
         bloodkit.work_body<Msg>(worker_box, { w => work(w) })
     }
 }

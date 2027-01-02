@@ -1,0 +1,57 @@
+/// Updates, without a network or a signature. The whole way, from an old to a new app, only runs on a Mac:
+/// `tools/try-update.sh`.
+namespace diskmap
+
+test "a version is newer by its numbers" {
+    assert is_newer("1.10.0", "1.9.9")
+    assert is_newer("2.0.0", "1.99.99")
+    assert is_newer("1.3.1", "1.3.0")
+    assert !is_newer("1.3.0", "1.3.0")
+    assert !is_newer("1.2.9", "1.3.0")
+    for bad in ["", "1.4", "v1.4.0", "1.4.0-beta", "1..0", "1.4.0.0", "-1.4.0", "99999999999999999999.0.0"] { assert !is_newer(bad, "1.3.0") }
+}
+
+test "the Mac has to be new enough" {
+    assert runs_on("15.6", "15.0")
+    assert runs_on("26", "15.0")
+    assert runs_on("15.0", "15.0.0")
+    assert !runs_on("15.6.1", "16.0")
+}
+
+const SUM: str = "fad15cf7322937c6603a2268ecbd2d32421a3c1d511c1838374f4bb13beec78b"
+
+test "only a release that makes sense is taken" {
+    let good = "{\"version\":\"1.4.0\",\"file\":\"Blood-Map-1.4.0.zip\",\"sha256\":\"$SUM\",\"size\":3629274,\"macos\":\"15.0\"}"
+    assert release_in(good) is .Some(r) && r.version == "1.4.0" && r.size == 3629274
+    // What a later release script adds doesn't stop this version from updating.
+    assert release_in(good.replace("{\"version\"", "{\"more\":[1,{\"a\":2}],\"version\"")).is_some()
+    for (from, to) in [("Blood-Map-1.4.0.zip", "../Blood-Map-1.4.0.zip"), ("Blood-Map-1.4.0.zip", "https://a.example/x.zip"), (SUM, "fad15"), (SUM, SUM.replace("f", "F")), ("3629274", "0"), ("3629274", "900000000"), ("\"1.4.0\"", "\"1.4\"")] {
+        assert release_in(good.replace(from, to)) is .None
+    }
+    assert release_in("<html>Not found</html>") is .None
+}
+
+test "only a certificate makes a rule for updates" {
+    let own = "designated => identifier \"local.blood.diskmap\" and certificate leaf = H\"0a1b\"\n"
+    assert rule_in(own) is .Some(r) && r == "identifier \"local.blood.diskmap\" and certificate leaf = H\"0a1b\""
+    assert rule_in("# designated => cdhash H\"0a1b\"\n") is .None
+    assert rule_in("designated => cdhash H\"0a1b\"\n") is .None
+    assert rule_in("") is .None
+}
+
+test "the app is found from its program" {
+    assert app_in("/Applications/Blood Map.app/Contents/MacOS/Blood Map") == "/Applications/Blood Map.app"
+    assert app_in("/Users/a/My apps/B 2.app/Contents/MacOS/Blood Map") == "/Users/a/My apps/B 2.app"
+    assert app_in("/Users/a/map/Blood Map") == ""
+}
+
+test "updates come over https" {
+    let c = update_config("https://a.example/x", "/tmp/a \"b\"", 10, false)
+    assert c.contains("proto = \"=https\"") && c.contains("proto-redir = \"=https\"") && c.contains("max-filesize = 10\n")
+    assert c.contains("output = \"/tmp/a \\\"b\\\"\"")
+}
+
+test "only this Mac can be a test server" {
+    assert test_server("http://127.0.0.1:8000/a/latest.json") == "http://127.0.0.1:8000/a/latest.json"
+    for bad in ["", "https://a.example/latest.json", "http://127.0.0.1.a.example/latest.json", "http://127.0.0.1:8000/other"] { assert test_server(bad).is_empty() }
+}

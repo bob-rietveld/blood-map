@@ -4,7 +4,10 @@
 
 A small Mac app that shows what is using space on your disk as a clickable map. Bigger tiles take up more space. It is written in [Blood](https://github.com/anomalyco/blood), and its window is made with [BloodKit](https://github.com/copey02/bloodkit): Apple's own sidebar, toolbar, table and menus around a map drawn with Metal.
 
-![Map of /System/Library](docs/map.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/map-dark.png">
+  <img src="docs/map.png" alt="Map of /System/Library">
+</picture>
 
 ## What it does
 
@@ -13,8 +16,11 @@ A small Mac app that shows what is using space on your disk as a clickable map. 
 - **Largest files:** lists the 100 biggest files in the open folder. Double-click one to find it on the map.
 - **Saved scans:** the map opens with your last scan and reads only the folders that changed since.
 - **Copy path** and **Show in Finder** for the selected file or the open folder.
+- **Updates:** looks for a new version by itself and puts it in place when you quit. You can turn this off.
 
-Blood Map only looks. It has no way to delete or change your files, and it sends nothing anywhere ([privacy policy](docs/privacy.md)).
+Blood Map only looks. It has no way to delete or change your files, and nothing about them leaves your Mac ([privacy policy](docs/privacy.md)).
+
+![A selected file, with its size and place in the inspector](docs/inspector.png)
 
 ![The largest files in /System/Library](docs/largest-files.png)
 
@@ -23,6 +29,10 @@ Blood Map only looks. It has no way to delete or change your files, and it sends
 Get the zip from the [latest release](https://github.com/bob-rietveld/blood-map/releases/latest). You need a Mac with Apple silicon and macOS 15 or later.
 
 Drag Blood Map to your Applications folder and open it. macOS blocks it the first time, because the app isn't notarized by Apple. Click Done, then go to System Settings > Privacy & Security and click Open Anyway. You only do this once.
+
+From version 0.4.0 on, Blood Map keeps itself up to date. It looks for a new version on this page soon after it opens and every 6 hours after that, and only accepts one signed by the same developer. **Restart to Update** puts it in place at once; otherwise that happens when you quit. To stop this, turn off **Update Automatically** in the File menu; **Check for Updates…** still works then.
+
+Version 0.3.1 can't update itself. Replace it by hand once: quit it, and drag the new one to Applications.
 
 ## Build it
 
@@ -68,6 +78,7 @@ A full scan uses 16 background readers and asks macOS for a whole folder at a ti
 - A file with several hard links is counted once. Copies that share space on APFS (clones) are each counted in full.
 - Each folder lists its 200 largest files, and groups the rest as "smaller files".
 - Everything is read again when the last full scan is more than 30 days old.
+- A copy you build yourself doesn't update itself. The App Store version leaves updates to the App Store.
 - Saved scans are in `~/Library/Caches/local.blood.diskmap`. They hold file names and sizes, stay on your Mac, and can be deleted at any time. A scan of 1.7 million files takes 37 MB.
 
 ## Working on it
@@ -76,6 +87,7 @@ A full scan uses 16 background readers and asks macOS for a whole folder at a ti
 blood check
 blood test
 blood run diskmap.list.main -- ~/Downloads   # prints the largest folders
+tools/try-update.sh                          # plays good and bad updates of the app you built
 ```
 
 | File | Contents |
@@ -83,6 +95,7 @@ blood run diskmap.list.main -- ~/Downloads   # prints the largest folders
 | `app/src/draw.blood` | The window: sidebar, toolbar, map, list, inspector and menus |
 | `app/src/state.blood` | What the window remembers, and what a click does |
 | `app/src/worker.blood` | The thread that holds the map, reads folders and sends the window what to show |
+| `app/src/updates.blood` | What the window shows about updates, and the thread that looks for them |
 | `state.blood` | The open folder, the selection and the running scan |
 | `view.blood` | What the window shows of that, and where the tiles go |
 | `scan.blood` | Background readers and updating a saved scan |
@@ -90,6 +103,8 @@ blood run diskmap.list.main -- ~/Downloads   # prints the largest folders
 | `events.blood` | Finding changed folders with FSEvents |
 | `save.blood` | The saved scan file |
 | `access.blood` | Asking for folders and remembering them, for the App Store version |
+| `update.blood` | Fetching a new version, checking its signature and putting it in place |
 | `tree.blood`, `layout.blood` | The folder tree and the tile layout |
 | `list.blood` | The command-line version |
+| `tools/release.sh` | Signs and packs a release |
 | `icon.icns`, `docs/logo.svg` | The app icon and the drawing it is made from |
